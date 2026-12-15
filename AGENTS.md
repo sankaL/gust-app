@@ -20,6 +20,7 @@ Service-specific guidance lives in:
 - Design system direction: `docs/Design.md`
 - Database schema source of truth: `docs/database_schema.md`
 - Backend/database migration runbook: `docs/backend-database-migration-runbook.md`
+- Production deployment guide: `docs/deployment.md`
 - Task tracking: `docs/build-plan.md`
 - Decisions log: `docs/decisions-made/`
 - Task implementation notes: `docs/task-output/`
@@ -73,6 +74,8 @@ It is okay to say "I don't know" or "I am not sure" when uncertainty is real.
 Always tell me how confident you are in your answer (in percentage) and what information would increase confidence.
 
 ## Deployments
+See `docs/deployment.md` for the current Cloudflare Pages (frontend) + Railway (backend & crons) deployment workflow.
 Use GitHub CLI: https://cli.github.com/
 Use Supabase CLI: https://supabase.com/docs/guides/local-development/cli/getting-started
 Use Railway CLI: https://docs.railway.com/cli
+Use Wrangler (Cloudflare Pages): https://developers.cloudflare.com/workers/wrangler/

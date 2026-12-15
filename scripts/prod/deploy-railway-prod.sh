@@ -57,6 +57,7 @@ railway_cli() {
 service_path() {
   case "$1" in
     backend) printf 'backend\n' ;;
+    task-reminder-cron) printf 'backend\n' ;;
     frontend) printf 'frontend\n' ;;
     digest-daily-cron) printf 'deploy/digest-daily-cron\n' ;;
     digest-weekly-cron) printf 'deploy/digest-weekly-cron\n' ;;
@@ -67,13 +68,15 @@ service_path() {
 
 service_uses_repository_root() {
   case "$1" in
-    backend|frontend) printf 'true\n' ;;
+    backend|task-reminder-cron|frontend) printf 'true\n' ;;
     *) printf 'false\n' ;;
   esac
 }
 
 default_services() {
-  printf '%s\n' backend frontend digest-daily-cron digest-weekly-cron
+  # Frontend is hosted on Cloudflare Pages (`gust-frontend`); pass `frontend`
+  # explicitly only for an emergency Railway rollback.
+  printf '%s\n' backend task-reminder-cron digest-daily-cron digest-weekly-cron
 }
 
 parse_deployment_id() {

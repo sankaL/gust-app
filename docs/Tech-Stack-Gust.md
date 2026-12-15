@@ -36,17 +36,18 @@ The frontend talks only to the backend API. It does not call the database, trans
 | Transcription | Mistral Voxtral Mini Transcribe 3 via OpenRouter (`mistralai/voxtral-mini-transcribe-3-0`) | One synchronous request per recording; reuses the OpenRouter account |
 | Extraction | Claude Haiku 5.5 via OpenRouter's Anthropic-compatible API (official `anthropic` SDK), JSON-schema structured outputs | One OpenRouter key for all AI calls; thinking off, schema-constrained output |
 | Email | Resend | Simple transactional email API with idempotency support |
-| Hosting | Railway | Simple deployment for the API, frontend, and scheduled jobs |
+| Hosting | Cloudflare Pages (frontend) + Railway (API and scheduled jobs) | Free static edge hosting for the SPA; sleeping API and cron containers on Railway |
 | Agent access | MCP Python SDK `mcp` 2.3.x (`MCPServer`, Streamable HTTP, stateless, JSON responses), mounted inside the backend | Lets a user's own AI agent (Meta Muse first) read and change their data with a per-user bearer token |
 
 Production topology:
 
-- frontend served from `https://gustapp.ca`
-- backend served from `https://api.gustapp.ca`, including the MCP endpoint `https://api.gustapp.ca/mcp` when `MCP_SERVER_ENABLED=true`
+- frontend served from `https://gustapp.ca` via Cloudflare Pages (`gust-frontend`) with SPA fallback `frontend/public/_redirects`
+- backend served from `https://api.gustapp.ca` on Railway (`sleepApplication=true`, `DB_NULL_POOL=true`), including the MCP endpoint `https://api.gustapp.ca/mcp` when `MCP_SERVER_ENABLED=true`
 - Supabase Auth and project APIs served from `https://auth.gustapp.ca` after custom-domain activation
+- Deployment guide: `docs/deployment.md`
 - Railway deployment config lives alongside each deployable unit:
-  - `frontend/railway.json`
   - `backend/railway.json`
+  - `backend/railway.task-reminder-cron.json`
   - `deploy/digest-daily-cron/railway.json`
   - `deploy/digest-weekly-cron/railway.json`
   - `deploy/db-keepalive/railway.json`
@@ -424,7 +425,7 @@ Committed cron split:
 
 - `digest-daily-cron` calls `POST /internal/reminders/run?mode=daily`
 - `digest-weekly-cron` calls `POST /internal/reminders/run?mode=weekly`
-- `task-reminder-cron` calls `POST /internal/reminders/run?mode=task` every five minutes. It is intentionally short-lived, uses the existing shared-secret boundary, and accepts a small delivery variance.
+- `task-reminder-cron` runs `/app/.venv/bin/python -m app.ops.run_reminders --mode task` directly against Postgres every five minutes using the backend image (`backend/railway.task-reminder-cron.json`). Running directly avoids waking the sleeping `backend` web service while keeping 5-minute reminder precision.
 - `db-keepalive` runs `select now()` with `psql` every six hours (`17 */6 * * *` UTC) so the Supabase Free Plan project is not auto-paused after 7 days of low activity. It connects straight to Postgres through `DATABASE_URL=${{backend.DATABASE_URL}}` (the non-bypass runtime role), so it keeps working even if the backend or the other crons are stopped. Its schedule, `NEVER` restart policy, and Dockerfile path are also set on the Railway service itself, because Railway did not apply this service's `railway.json` on its first deploys.
 - both jobs use the same shared-secret header as other internal jobs
 - no separate cron microservice codebase is required; this is deployment configuration only
