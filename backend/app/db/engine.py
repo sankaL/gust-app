@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -8,6 +9,7 @@ from threading import Lock
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Connection, Engine, make_url
+from sqlalchemy.pool import NullPool
 
 from app.core.settings import get_settings
 
@@ -43,19 +45,32 @@ class DatabaseActor:
             raise ValueError("The MCP token-lookup actor cannot act as a user or internal job.")
 
 
+def _resolve_use_null_pool() -> bool:
+    return os.getenv("DB_NULL_POOL", "").strip().lower() in {"1", "true", "yes"}
+
+
 def build_engine(database_url: str | None = None) -> Engine:
     url = database_url or get_settings().database_url
+    use_null_pool = _resolve_use_null_pool()
     with _engine_registry_lock:
         engine = _engine_registry.get(url)
         if engine is None:
-            engine = create_engine(url, **engine_options(url))
+            engine = create_engine(url, **engine_options(url, use_null_pool=use_null_pool))
             if engine.dialect.name == "sqlite":
                 event.listen(engine, "connect", _enable_sqlite_foreign_keys)
             _engine_registry[url] = engine
         return engine
 
 
-def engine_options(database_url: str) -> dict[str, object]:
+def engine_options(database_url: str, *, use_null_pool: bool = False) -> dict[str, object]:
+    is_postgres = make_url(database_url).get_backend_name() == "postgresql"
+    if use_null_pool and is_postgres:
+        # Close each Postgres connection when its transaction finishes so idle TCP
+        # keepalives never keep serverless/sleeping containers awake on Railway.
+        return {
+            "poolclass": NullPool,
+            "hide_parameters": True,
+        }
     options: dict[str, object] = {
         "pool_pre_ping": True,
         "pool_recycle": POOL_RECYCLE_SECONDS,
@@ -63,7 +78,7 @@ def engine_options(database_url: str) -> dict[str, object]:
         # which logger.exception would otherwise write to the logs.
         "hide_parameters": True,
     }
-    if make_url(database_url).get_backend_name() == "postgresql":
+    if is_postgres:
         options["connect_args"] = dict(POSTGRES_KEEPALIVE_CONNECT_ARGS)
     return options
 

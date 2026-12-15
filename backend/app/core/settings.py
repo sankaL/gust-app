@@ -30,6 +30,10 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("GUST_DEV_MODE"),
     )
     database_url: str = Field(validation_alias=AliasChoices("DATABASE_URL"))
+    db_null_pool: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("DB_NULL_POOL"),
+    )
     migration_database_url: str | None = Field(
         default=None,
         validation_alias=AliasChoices("MIGRATION_DATABASE_URL"),

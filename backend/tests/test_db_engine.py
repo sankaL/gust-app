@@ -151,3 +151,17 @@ def test_sqlite_engines_do_not_receive_postgres_keepalives() -> None:
 
     assert "connect_args" not in options
     assert options["pool_recycle"] == 30 * 60
+
+
+def test_postgres_null_pool_disables_pooling_and_keepalives() -> None:
+    from sqlalchemy.pool import NullPool
+
+    options = engine_options(
+        "postgresql+psycopg://gust:secret@db.example.test:5432/postgres",
+        use_null_pool=True,
+    )
+
+    assert options == {
+        "poolclass": NullPool,
+        "hide_parameters": True,
+    }
