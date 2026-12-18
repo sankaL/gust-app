@@ -24,6 +24,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     private var limitSignaled = false
     private var onLimitReached: (@Sendable () -> Void)?
     private(set) var active: Draft?
+    var activeEngine: AVAudioEngine? { engine }
     private var activeFolder: URL?
     private var player: AVAudioPlayer?
     private var playerOwner: UUID?
@@ -113,7 +114,16 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
             do {
                 if segment == nil {
                     let url = folder.appendingPathComponent(String(format: "%012lld.open.caf", samples))
-                    segment = try AVAudioFile(forWriting: url, settings: format.settings,
+                    let fileSettings: [String: Any] = [
+                        AVFormatIDKey: kAudioFormatLinearPCM,
+                        AVSampleRateKey: format.sampleRate,
+                        AVNumberOfChannelsKey: format.channelCount,
+                        AVLinearPCMBitDepthKey: 32,
+                        AVLinearPCMIsFloatKey: true,
+                        AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsNonInterleaved: false
+                    ]
+                    segment = try AVAudioFile(forWriting: url, settings: fileSettings,
                                               commonFormat: format.commonFormat, interleaved: format.isInterleaved)
                     pending = url
                 }
@@ -188,11 +198,30 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     func interrupt() throws {
         guard var draft = active, let folder = activeFolder else { return }
         draft.state = "interrupted"
+        let recorded = writer.withLock { samples }
         do { try stopEngine() } catch {
-            try write(draft, at: folder)
+            if hasRecoverableAudio(at: folder) {
+                try write(draft, at: folder)
+            } else {
+                try? files.removeItem(at: folder)
+            }
             throw error
         }
-        try write(draft, at: folder)
+        if recorded > 0 || hasRecoverableAudio(at: folder) {
+            try write(draft, at: folder)
+        } else {
+            try? files.removeItem(at: folder)
+        }
+    }
+
+    private nonisolated func hasRecoverableAudio(at folder: URL) -> Bool {
+        guard let items = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
+            return false
+        }
+        return items.contains { url in
+            url.lastPathComponent == "capture.m4a" ||
+                (url.pathExtension == "caf" && !url.lastPathComponent.hasSuffix(".open.caf"))
+        }
     }
 
     /// Stops recording on the caller's thread and returns the draft ID so heavy AAC encoding
@@ -235,6 +264,10 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
             guard let draft = try? load(owner: owner, id: id) else { return nil }
             var normalized = draft
             if normalized.state == "recording" { normalized.state = "interrupted" }
+            if normalized.text == nil && normalized.state == "interrupted" && !hasRecoverableAudio(at: url) {
+                try? files.removeItem(at: url)
+                return nil
+            }
             return normalized
         }.sorted { $0.recordedAt > $1.recordedAt }
     }

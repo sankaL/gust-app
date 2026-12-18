@@ -51,12 +51,12 @@ function ReviewBell() {
 export function ScreenHeader({ eyebrow, title, actions, showBell = true }: { eyebrow: ReactNode; title: ReactNode; actions?: ReactNode; showBell?: boolean }) {
   const shell = useMobileShell()
   return (
-    <header className="flex items-start justify-between gap-3 pb-5 pt-4">
-      <div className="min-w-0 animate-rise-in">
-        <p className="font-body text-[1.02rem] font-semibold text-on-surface/80 dark:text-[0.78rem] dark:uppercase dark:tracking-[0.16em] dark:text-on-surface-variant">{eyebrow}</p>
-        <h1 className="mt-0.5 truncate font-display text-[clamp(1.6rem,7.4vw,2.05rem)] font-extrabold leading-[1.12] tracking-[-0.025em] text-on-surface">{title}</h1>
+    <header className="flex items-center justify-between gap-3 pb-5 pt-4">
+      <div className="flex min-w-0 flex-col justify-center animate-rise-in">
+        <p className="font-body text-[0.75rem] font-medium leading-[1rem] tracking-[0.01em] text-on-surface-variant dark:text-[0.72rem] dark:uppercase dark:tracking-[0.14em]">{eyebrow}</p>
+        <h1 className="mt-0.5 truncate font-display text-[1.4rem] font-bold leading-[1.625rem] tracking-[-0.02em] text-on-surface">{title}</h1>
       </div>
-      <div className="flex shrink-0 items-center gap-2 pt-1.5">
+      <div className="flex shrink-0 items-center gap-2">
         {actions}
         {shell?.topBarAction}
         {showBell ? <ReviewBell /> : null}

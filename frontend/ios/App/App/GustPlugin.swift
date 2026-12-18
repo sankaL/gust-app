@@ -35,15 +35,23 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
         observers.append(center.addObserver(
             forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
         ) { [weak self] notification in
-            guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
-                  reason == .oldDeviceUnavailable || reason == .categoryChange else { return }
-            self?.scheduleInterrupt()
+            guard let self, self.recorder.active != nil,
+                  let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+            if reason == .oldDeviceUnavailable {
+                self.scheduleInterrupt()
+            } else if reason == .categoryChange,
+                      AVAudioSession.sharedInstance().category != .playAndRecord {
+                // Ignore the .categoryChange notification fired by our own start() setCategory(.playAndRecord).
+                self.scheduleInterrupt()
+            }
         })
         observers.append(center.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.scheduleInterrupt()
+        ) { [weak self] notification in
+            guard let self, let activeEngine = self.recorder.activeEngine,
+                  notification.object as AnyObject === activeEngine else { return }
+            self.scheduleInterrupt()
         })
         observers.append(center.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main

@@ -141,8 +141,8 @@ export function SegmentedControl<T extends string>({ label, options, value, onCh
 export function SectionLabel({ icon: Icon, children, count, tone = 'default', as: Heading = 'h3' }: { icon?: LucideIcon; children: ReactNode; count?: number; tone?: 'default' | 'alert'; as?: 'h2' | 'h3' }) {
   return (
     <div className="flex items-center justify-between gap-3 px-1">
-      <Heading className={`flex items-center gap-2 font-display text-[1.05rem] font-bold tracking-[-0.01em] dark:font-body dark:text-[0.78rem] dark:font-semibold dark:uppercase dark:tracking-[0.14em] ${tone === 'alert' ? 'text-tertiary' : 'text-on-surface dark:text-on-surface-variant'}`}>
-        {Icon ? <Icon aria-hidden="true" className="h-[1.1rem] w-[1.1rem] dark:h-4 dark:w-4" strokeWidth={2.2} /> : null}
+      <Heading className={`flex items-center gap-2 font-display text-[0.94rem] font-semibold tracking-[-0.01em] dark:font-body dark:text-[0.76rem] dark:font-medium dark:uppercase dark:tracking-[0.14em] ${tone === 'alert' ? 'text-tertiary' : 'text-on-surface dark:text-on-surface-variant'}`}>
+        {Icon ? <Icon aria-hidden="true" className="h-4 w-4" strokeWidth={2} /> : null}
         {children}
       </Heading>
       {count !== undefined ? <span className="font-body text-xs font-medium text-on-surface-variant">{count} {count === 1 ? 'task' : 'tasks'}</span> : null}

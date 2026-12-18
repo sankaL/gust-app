@@ -42,13 +42,13 @@ function CompletedTaskCard({
   return (
     <article role="button" tabIndex={0} onClick={onOpen} onKeyDown={handleKeyDown} className="group cursor-pointer rounded-[1.4rem] bg-surface-container-high p-4 shadow-card outline-none ring-1 ring-inset ring-outline/40 transition-all duration-200 focus-visible:ring-2 focus-visible:ring-primary/60 active:scale-[0.99] active:bg-surface-container-highest">
       <div className="flex gap-3.5">
-        <div className="flex w-12 shrink-0 flex-col items-center pt-0.5" aria-hidden="true">
-          <span className="font-display text-[1.02rem] font-extrabold leading-none text-on-surface-variant">{column.top}</span>
-          <span className="mt-1.5 font-body text-[0.66rem] font-semibold uppercase tracking-[0.08em] text-on-surface-variant">{column.bottom}</span>
+        <div className="flex w-12 shrink-0 flex-col items-center" aria-hidden="true">
+          <span className="font-display text-[0.92rem] font-semibold leading-[1.35rem] text-on-surface-variant">{column.top}</span>
+          <span className="mt-0.5 font-body text-[0.62rem] font-medium uppercase tracking-[0.08em] text-on-surface-variant">{column.bottom}</span>
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-2">
-            <h3 className="min-w-0 flex-1 truncate font-display text-[1.02rem] font-bold leading-snug text-on-surface/75 line-through decoration-on-surface-variant/40" title={task.title}>{task.title}</h3>
+            <h3 className="min-w-0 flex-1 truncate font-display text-[0.94rem] font-medium leading-[1.35rem] tracking-[-0.01em] text-on-surface/75 line-through decoration-on-surface-variant/40" title={task.title}>{task.title}</h3>
             <button
               type="button"
               onClick={(event) => { event.stopPropagation(); onRestore() }}

@@ -34,9 +34,9 @@ function TimeColumn({ task, todayIso }: { task: TaskSummary; todayIso: string })
   const { top, bottom, label } = timeColumn(task, todayIso)
   const overdue = Boolean(task.due_date && task.due_date < todayIso)
   return (
-    <div className="flex w-12 shrink-0 flex-col items-center pt-0.5" aria-label={label}>
-      <span className={`font-display font-extrabold leading-none tracking-[-0.02em] ${top.length > 4 ? 'text-[0.85rem]' : 'text-[1.02rem]'} ${overdue ? 'text-tertiary' : 'text-on-surface'}`}>{top}</span>
-      <span className="mt-1.5 font-body text-[0.66rem] font-semibold uppercase tracking-[0.08em] text-on-surface-variant">{bottom}</span>
+    <div className="flex w-12 shrink-0 flex-col items-center" aria-label={label}>
+      <span className={`font-display font-semibold leading-[1.35rem] tracking-[-0.015em] ${top.length > 4 ? 'text-[0.8rem]' : 'text-[0.92rem]'} ${overdue ? 'text-tertiary' : 'text-on-surface'}`}>{top}</span>
+      <span className="mt-0.5 font-body text-[0.62rem] font-medium uppercase tracking-[0.08em] text-on-surface-variant">{bottom}</span>
       <span aria-hidden="true" className="mt-2.5 w-px flex-1 rounded-full bg-gradient-to-b from-outline to-transparent" />
     </div>
   )
@@ -65,12 +65,12 @@ export function OpenTaskCardContent({ task, todayIso, isBusy, isCompleting, show
       <div className="min-w-0 flex-1 pb-0.5">
         <div className="flex items-start gap-2">
           <h3
-            className={`min-w-0 flex-1 font-display text-[1.04rem] font-bold leading-snug tracking-[-0.01em] transition-colors duration-300 ${isCompleting ? 'text-on-surface-variant line-through decoration-2' : 'text-on-surface'}`}
+            className={`min-w-0 flex-1 font-display text-[0.94rem] font-medium leading-[1.35rem] tracking-[-0.01em] transition-colors duration-300 ${isCompleting ? 'text-on-surface-variant line-through decoration-2' : 'text-on-surface'}`}
             title={task.title}
           >
             {task.title}
           </h3>
-          <div className="-my-1 flex shrink-0 items-center gap-1.5" onPointerDown={(event) => event.stopPropagation()}>
+          <div className="-mt-1 flex shrink-0 items-center gap-1.5" onPointerDown={(event) => event.stopPropagation()}>
             {onDelete ? (
               <button
                 type="button"
