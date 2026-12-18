@@ -66,7 +66,7 @@ async def complete(
                     {"role": "user", "content": content},
                 ],
                 "max_tokens": max_tokens,
-                "reasoning": {"enabled": False},
+                "reasoning": {"effort": "minimal", "exclude": True},
                 "response_format": {"type": "json_object"},
             },
         )

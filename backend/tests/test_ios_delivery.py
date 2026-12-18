@@ -578,3 +578,53 @@ def test_apple_push_test_rate_limit_returns_429_and_cleans_invalid_token(
     monkeypatch.setattr(ApplePush, "send", invalid_send)
     assert client.post("/settings/apple-push/test", headers=headers).status_code == 503
     assert client.get("/settings/apple-push").json()["connected"] is False
+
+
+@pytest.mark.anyio
+async def test_openrouter_complete_uses_minimal_excluded_reasoning(monkeypatch):
+    from app.services.openrouter_models import MUSE_MODEL, complete
+
+    captured: dict[str, object] = {}
+
+    class _FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]}
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            del kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url: str, *, headers: dict[str, str], json: dict[str, object]):
+            del headers
+            captured["url"] = url
+            captured["json"] = json
+            return _FakeResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    settings = Settings(
+        _env_file=None,
+        APP_ENV="test",
+        DATABASE_URL="sqlite://",
+        OPENROUTER_API_KEY="test-key",
+    )
+    out = await complete(
+        settings,
+        model=MUSE_MODEL,
+        system="sys",
+        content="hi",
+        max_tokens=512,
+        timeout=5.0,
+    )
+    assert out == '{"ok": true}'
+    assert captured["json"]["reasoning"] == {"effort": "minimal", "exclude": True}
