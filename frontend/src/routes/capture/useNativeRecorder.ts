@@ -121,6 +121,9 @@ export function useNativeRecorder(onSaved: (draft: NativeDraft) => void, signedI
       setRecording(false)
       setLevel(0)
       setError('The recording could not be finalized. Check Saved recordings.')
+      void gustNative.recordingState().then(({ recording, seconds: recorded }) => {
+        if (mounted.current) { setRecording(recording); setSeconds(recorded) }
+      }).catch(() => undefined)
     }).finally(() => {
       busy.current = false
       if (mounted.current) setLoading(false)

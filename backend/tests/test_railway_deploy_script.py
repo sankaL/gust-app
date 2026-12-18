@@ -16,8 +16,8 @@ def test_railway_fallback_uses_service_root_contracts() -> None:
             "bash",
             "scripts/prod/deploy-railway-prod.sh",
             "backend",
-            "frontend",
-            "digest-daily-cron",
+            "task-reminder-cron",
+            "db-keepalive",
         ],
         cwd=repo_root,
         env=environment,
@@ -27,11 +27,10 @@ def test_railway_fallback_uses_service_root_contracts() -> None:
     )
 
     assert "DRY RUN: railway up -s backend" in result.stdout
-    assert "DRY RUN: railway up -s frontend" in result.stdout
+    assert "DRY RUN: railway up -s task-reminder-cron" in result.stdout
     assert "railway up backend --path-as-root" not in result.stdout
-    assert "railway up frontend --path-as-root" not in result.stdout
     assert (
-        "railway up deploy/digest-daily-cron --path-as-root -s digest-daily-cron"
+        "railway up deploy/db-keepalive --path-as-root -s db-keepalive"
         in result.stdout
     )
 

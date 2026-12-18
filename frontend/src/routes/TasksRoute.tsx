@@ -9,7 +9,7 @@ import { useOpenTaskRouteQueries } from '../hooks/useTaskRouteQueries'
 import { useTaskListRouteState } from '../hooks/useTaskListRouteState'
 import { countTasksByDueDate, useAllOpenTasksQuery } from '../hooks/useAllTasksViewModel'
 import { type TaskSummary } from '../lib/api'
-import { getTodayIsoDate, isValidIsoDate } from '../lib/desktopData'
+import { getTodayIsoDate, isValidIsoDate } from '../lib/dateUtils'
 import { refreshTaskScreenQueries } from '../lib/taskScreenCache'
 
 function normalizeTaskItems(data: unknown): TaskSummary[] {

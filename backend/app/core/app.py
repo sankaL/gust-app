@@ -14,7 +14,6 @@ from app.api.routes import (
     groups,
     health,
     notifications,
-    reminders,
     tasks,
 )
 from app.core.errors import (
@@ -109,11 +108,6 @@ def create_app() -> FastAPI:
         agent_access.router,
         prefix="/settings/agent-access",
         tags=["agent-access-settings"],
-    )
-    app.include_router(
-        reminders.router,
-        prefix="/internal/reminders",
-        tags=["internal-reminders"],
     )
     # Last, so the MCP routes never shadow an API route.
     app.state.mcp_runtime = install_mcp(app, settings)

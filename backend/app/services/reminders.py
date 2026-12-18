@@ -7,7 +7,6 @@ import logging
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
-from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -25,7 +24,6 @@ from app.db.repositories import (
     delete_expired_captures,
     fail_claimed_reminder,
     get_digest_dispatch,
-    get_group,
     get_notification_preferences,
     get_reminder_by_id,
     get_task,
@@ -35,12 +33,10 @@ from app.db.repositories import (
     list_open_tasks_due_on_date,
     list_open_tasks_overdue_before_date,
     list_open_tasks_without_due_date,
-    list_subtasks,
     list_users,
     mark_reminder_sent,
     requeue_claimed_reminder,
     requeue_expired_claims,
-    update_notification_preferences,
     upsert_digest_dispatch,
 )
 from app.db.schema import digest_dispatches
@@ -48,16 +44,9 @@ from app.services.agent_access import AgentAccessService
 from app.services.apple_push import ApplePush, ApplePushError, get_installation, remove_installation
 from app.services.digest_email import Section, render, summarize
 from app.services.model_preferences import load_selection
-from app.services.pushover import PushoverDeliveryError, PushoverService
-from app.services.pushover_formatting import (
-    build_daily_digest_message,
-    build_task_reminder_message,
-    build_weekly_digest_message,
-)
 
 logger = logging.getLogger("gust.api")
 
-INTERNAL_JOB_SECRET_HEADER = "X-Internal-Job-Secret"
 DIGEST_TIMEZONE = ZoneInfo("America/New_York")
 UNDATED_DIGEST_TASK_LIMIT = 5
 DIGEST_LOGO_PATH = "/icons/icon-192.png"
@@ -195,11 +184,9 @@ class ReminderWorkerService:
         *,
         settings: Settings,
         reminder_delivery_service: ResendReminderService,
-        pushover_service: PushoverService | None = None,
     ) -> None:
         self.settings = settings
         self.reminder_delivery_service = reminder_delivery_service
-        self.pushover_service = pushover_service or PushoverService(settings)
 
     async def run_due_work(self, *, mode: DigestMode) -> ReminderRunSummary:
         now_utc = datetime.now(UTC)
@@ -698,150 +685,27 @@ class ReminderWorkerService:
             )
             return 0
 
-    async def _run_task_reminders(  # noqa: C901
+    async def _run_task_reminders(
         self,
         *,
         summary: ReminderRunSummary,
         now_utc: datetime,
     ) -> ReminderRunSummary:
         apple_push = ApplePush(self.settings)
-        if not self.pushover_service.is_enabled and not apple_push.available:
+        if not apple_push.available:
             return summary
         claimed = await run_blocking(self._claim_due_reminders_sync, now_utc)
         apns_client: httpx.AsyncClient | None = None
-        if apple_push.available and claimed:
+        if claimed:
             apns_client = httpx.AsyncClient(
                 http2=True, timeout=8, transport=apple_push.transport, follow_redirects=False
             )
         try:
             for reminder in claimed:
                 summary.attempted += 1
-                if apple_push.available and await self._deliver_apple_task(
+                await self._deliver_apple_task(
                     apple_push, reminder, now_utc, summary, client=apns_client
-                ):
-                    continue
-                with internal_job_connection_scope(self.settings.database_url) as connection:
-                    preferences = get_notification_preferences(connection, user_id=reminder.user_id)
-                    task = get_task(connection, user_id=reminder.user_id, task_id=reminder.task_id)
-                    user = get_user(connection, reminder.user_id)
-                    if (
-                        task is None
-                        or not self.pushover_service.is_enabled
-                        or not preferences.pushover_enabled
-                        or not preferences.pushover_task_reminders_enabled
-                        or not preferences.pushover_user_key_encrypted
-                        or user is None
-                    ):
-                        cancel_claimed_reminder(
-                            connection,
-                            reminder_id=reminder.id,
-                            claim_token=reminder.claim_token or "",
-                        )
-                        summary.skipped += 1
-                        continue
-                    if task.reminder_at is not None and now_utc > task.reminder_at:
-                        cancel_claimed_reminder(
-                            connection,
-                            reminder_id=reminder.id,
-                            claim_token=reminder.claim_token or "",
-                        )
-                        summary.skipped += 1
-                        continue
-                    if (
-                        task.reminder_date is not None
-                        and now_utc.astimezone(ZoneInfo(user.timezone)).date() > task.reminder_date
-                    ):
-                        cancel_claimed_reminder(
-                            connection,
-                            reminder_id=reminder.id,
-                            claim_token=reminder.claim_token or "",
-                        )
-                        summary.skipped += 1
-                        continue
-                    encrypted_key = preferences.pushover_user_key_encrypted
-                    group = get_group(
-                        connection,
-                        user_id=reminder.user_id,
-                        group_id=task.group_id,
-                    )
-                    if group is None:
-                        cancel_claimed_reminder(
-                            connection,
-                            reminder_id=reminder.id,
-                            claim_token=reminder.claim_token or "",
-                        )
-                        summary.skipped += 1
-                        continue
-                    task_subtasks = list_subtasks(
-                        connection,
-                        user_id=reminder.user_id,
-                        task_id=reminder.task_id,
-                    )
-                try:
-                    user_key = self.pushover_service.decrypt_user_key(encrypted_key)
-                    task_query = urlencode({"group": "all", "task": reminder.task_id})
-                    task_url = (
-                        f"{(self.settings.frontend_app_url or '').rstrip('/')}/tasks?{task_query}"
-                    )
-                    result = await self.pushover_service.send(
-                        user_key=user_key,
-                        title="Gust task reminder",
-                        message=build_task_reminder_message(
-                            task=task,
-                            group_name=group.name,
-                            subtasks=task_subtasks,
-                            timezone=user.timezone,
-                        ),
-                        url=task_url,
-                        ttl_seconds=6 * 60 * 60 if task.reminder_at is not None else 24 * 60 * 60,
-                        html_enabled=True,
-                    )
-                except ConfigurationError:
-                    with internal_job_connection_scope(self.settings.database_url) as connection:
-                        fail_claimed_reminder(
-                            connection,
-                            reminder_id=reminder.id,
-                            claim_token=reminder.claim_token or "",
-                            error_code="pushover_not_configured",
-                        )
-                    summary.failed += 1
-                    continue
-                except PushoverDeliveryError as exc:
-                    with internal_job_connection_scope(self.settings.database_url) as connection:
-                        if exc.retryable and reminder.send_attempt_count < 2:
-                            delay_minutes = 5 if reminder.send_attempt_count == 0 else 15
-                            requeue_claimed_reminder(
-                                connection,
-                                reminder_id=reminder.id,
-                                claim_token=reminder.claim_token or "",
-                                error_code=exc.error_code,
-                                next_attempt_at=now_utc + timedelta(minutes=delay_minutes),
-                            )
-                            summary.retried += 1
-                        else:
-                            fail_claimed_reminder(
-                                connection,
-                                reminder_id=reminder.id,
-                                claim_token=reminder.claim_token or "",
-                                error_code=exc.error_code,
-                            )
-                            if exc.invalid_user_key:
-                                update_notification_preferences(
-                                    connection,
-                                    user_id=reminder.user_id,
-                                    values={"pushover_connection_error_code": "reconnect_required"},
-                                )
-                            summary.failed += 1
-                    continue
-                with internal_job_connection_scope(self.settings.database_url) as connection:
-                    mark_reminder_sent(
-                        connection,
-                        reminder_id=reminder.id,
-                        claim_token=reminder.claim_token or "",
-                        provider_message_id=result.request_id,
-                        sent_at=now_utc,
-                    )
-                summary.sent += 1
+                )
         finally:
             if apns_client is not None:
                 await apns_client.aclose()
@@ -859,12 +723,13 @@ class ReminderWorkerService:
 
     def _prepare_apple_task_sync(self, reminder, claim: str, now: datetime):
         with internal_job_connection_scope(self.settings.database_url) as connection:
-            installation = get_installation(connection, reminder.user_id)
-            if installation is None:
-                return "no_installation", None, None, None
             current = get_reminder_by_id(connection, reminder_id=reminder.id)
             if current is None or current.claim_token != claim or current.status != "claimed":
                 return "already_handled", None, None, None
+            installation = get_installation(connection, reminder.user_id)
+            if installation is None:
+                cancel_claimed_reminder(connection, reminder_id=reminder.id, claim_token=claim)
+                return "skipped", None, None, None
             task = get_task(connection, user_id=reminder.user_id, task_id=reminder.task_id)
             user = get_user(connection, reminder.user_id)
             reminder_at = None
@@ -976,7 +841,6 @@ class ReminderWorkerService:
             f"digest:{mode}:user:{user.id}:"
             f"start:{period.start_date.isoformat()}:end:{period.end_date.isoformat()}:channel:email"
         )
-        push_idempotency_key = email_idempotency_key.rsplit(":", 1)[0] + ":pushover"
 
         with internal_job_connection_scope(self.settings.database_url) as connection:
             preferences = get_notification_preferences(connection, user_id=user.id)
@@ -984,16 +848,6 @@ class ReminderWorkerService:
                 preferences.email_daily_enabled
                 if mode == "daily"
                 else preferences.email_weekly_enabled
-            )
-            push_enabled = (
-                self.pushover_service.is_enabled
-                and preferences.pushover_enabled
-                and preferences.pushover_user_key_encrypted is not None
-                and (
-                    preferences.pushover_daily_digest_enabled
-                    if mode == "daily"
-                    else preferences.pushover_weekly_digest_enabled
-                )
             )
             email_dispatch = get_digest_dispatch(
                 connection,
@@ -1003,23 +857,9 @@ class ReminderWorkerService:
                 period_end_date=period.end_date,
                 channel="email",
             )
-            push_dispatch = get_digest_dispatch(
-                connection,
-                user_id=user.id,
-                digest_type=mode,
-                period_start_date=period.start_date,
-                period_end_date=period.end_date,
-                channel="pushover",
-            )
-        if not email_enabled and not push_enabled:
+        if not email_enabled:
             return "already_processed"
-        email_pending = email_enabled and (
-            email_dispatch is None or email_dispatch.status not in {"sent", "skipped_empty"}
-        )
-        push_pending = push_enabled and (
-            push_dispatch is None or push_dispatch.status not in {"sent", "skipped_empty"}
-        )
-        if not email_pending and not push_pending:
+        if email_dispatch is not None and email_dispatch.status in {"sent", "skipped_empty"}:
             return "already_processed"
 
         if mode == "daily":
@@ -1041,29 +881,16 @@ class ReminderWorkerService:
                 )
 
             if not due_today and not overdue and not undated_open:
-                if email_pending:
-                    self._upsert_dispatch(
-                        user=user,
-                        mode=mode,
-                        period=period,
-                        status="skipped_empty",
-                        idempotency_key=email_idempotency_key,
-                        attempted_at=now_utc,
-                        provider_message_id=None,
-                        last_error_code=None,
-                    )
-                if push_pending:
-                    self._upsert_dispatch(
-                        user=user,
-                        mode=mode,
-                        period=period,
-                        channel="pushover",
-                        status="skipped_empty",
-                        idempotency_key=push_idempotency_key,
-                        attempted_at=now_utc,
-                        provider_message_id=None,
-                        last_error_code=None,
-                    )
+                self._upsert_dispatch(
+                    user=user,
+                    mode=mode,
+                    period=period,
+                    status="skipped_empty",
+                    idempotency_key=email_idempotency_key,
+                    attempted_at=now_utc,
+                    provider_message_id=None,
+                    last_error_code=None,
+                )
                 return "skipped_empty"
 
             subject = f"Gust Daily Brief - {period.start_date.isoformat()} (Eastern)"
@@ -1077,12 +904,6 @@ class ReminderWorkerService:
             html_body = self._build_daily_html_body(
                 user=user,
                 period=period,
-                due_today=due_today,
-                overdue=overdue,
-                undated_open=undated_open,
-            )
-            push_body = build_daily_digest_message(
-                digest_date=period.start_date,
                 due_today=due_today,
                 overdue=overdue,
                 undated_open=undated_open,
@@ -1111,29 +932,16 @@ class ReminderWorkerService:
                 )
 
             if not completed and not due_uncompleted and not undated_open:
-                if email_pending:
-                    self._upsert_dispatch(
-                        user=user,
-                        mode=mode,
-                        period=period,
-                        status="skipped_empty",
-                        idempotency_key=email_idempotency_key,
-                        attempted_at=now_utc,
-                        provider_message_id=None,
-                        last_error_code=None,
-                    )
-                if push_pending:
-                    self._upsert_dispatch(
-                        user=user,
-                        mode=mode,
-                        period=period,
-                        channel="pushover",
-                        status="skipped_empty",
-                        idempotency_key=push_idempotency_key,
-                        attempted_at=now_utc,
-                        provider_message_id=None,
-                        last_error_code=None,
-                    )
+                self._upsert_dispatch(
+                    user=user,
+                    mode=mode,
+                    period=period,
+                    status="skipped_empty",
+                    idempotency_key=email_idempotency_key,
+                    attempted_at=now_utc,
+                    provider_message_id=None,
+                    last_error_code=None,
+                )
                 return "skipped_empty"
 
             subject = (
@@ -1154,25 +962,15 @@ class ReminderWorkerService:
                 due_uncompleted=due_uncompleted,
                 undated_open=undated_open,
             )
-            push_body = build_weekly_digest_message(
-                start_date=period.start_date,
-                end_date=period.end_date,
-                completed=completed,
-                due_uncompleted=due_uncompleted,
-                undated_open=undated_open,
-            )
 
-        email_result: ReminderSendResult | None = None
-        delivery_failed = False
         try:
-            if email_pending:
-                email_result = await self.reminder_delivery_service.send_digest(
-                    to_email=user.email,
-                    subject=subject,
-                    text_body=text_body,
-                    html_body=html_body,
-                    idempotency_key=email_idempotency_key,
-                )
+            email_result = await self.reminder_delivery_service.send_digest(
+                to_email=user.email,
+                subject=subject,
+                text_body=text_body,
+                html_body=html_body,
+                idempotency_key=email_idempotency_key,
+            )
         except ReminderDeliveryError as exc:
             logger.warning(
                 "digest_delivery_failed",
@@ -1193,58 +991,19 @@ class ReminderWorkerService:
                 provider_message_id=None,
                 last_error_code=exc.error_code,
             )
-            delivery_failed = True
-
-        if email_result is not None:
-            self._upsert_dispatch(
-                user=user,
-                mode=mode,
-                period=period,
-                channel="email",
-                status="sent",
-                idempotency_key=email_idempotency_key,
-                attempted_at=now_utc,
-                provider_message_id=email_result.provider_message_id,
-                last_error_code=None,
-            )
-        if push_pending:
-            try:
-                push_result = await self.pushover_service.send(
-                    user_key=self.pushover_service.decrypt_user_key(
-                        preferences.pushover_user_key_encrypted or ""
-                    ),
-                    title="Gust Daily Brief" if mode == "daily" else "Gust Weekly Summary",
-                    message=push_body,
-                    url=self._frontend_tasks_url() or "https://gust.app/tasks",
-                    ttl_seconds=24 * 60 * 60 if mode == "daily" else 7 * 24 * 60 * 60,
-                    html_enabled=True,
-                )
-                self._upsert_dispatch(
-                    user=user,
-                    mode=mode,
-                    period=period,
-                    channel="pushover",
-                    status="sent",
-                    idempotency_key=push_idempotency_key,
-                    attempted_at=now_utc,
-                    provider_message_id=push_result.request_id,
-                    last_error_code=None,
-                )
-            except PushoverDeliveryError as exc:
-                self._upsert_dispatch(
-                    user=user,
-                    mode=mode,
-                    period=period,
-                    channel="pushover",
-                    status="failed",
-                    idempotency_key=push_idempotency_key,
-                    attempted_at=now_utc,
-                    provider_message_id=None,
-                    last_error_code=exc.error_code,
-                )
-                delivery_failed = True
-        if delivery_failed:
             return "failed"
+
+        self._upsert_dispatch(
+            user=user,
+            mode=mode,
+            period=period,
+            channel="email",
+            status="sent",
+            idempotency_key=email_idempotency_key,
+            attempted_at=now_utc,
+            provider_message_id=email_result.provider_message_id,
+            last_error_code=None,
+        )
         logger.info(
             "digest_sent",
             extra={
@@ -1261,7 +1020,7 @@ class ReminderWorkerService:
         user: UserRecord,
         mode: DigestMode,
         period: DigestPeriod,
-        channel: Literal["email", "pushover"] = "email",
+        channel: Literal["email"] = "email",
         status: DigestDispatchStatus,
         idempotency_key: str,
         attempted_at: datetime,

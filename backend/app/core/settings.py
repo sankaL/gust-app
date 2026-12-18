@@ -139,10 +139,6 @@ class Settings(BaseSettings):
         default="60/60,600/3600",
         validation_alias=AliasChoices("RATE_LIMIT_UNAUTHENTICATED_WRITE_IP"),
     )
-    rate_limit_internal_job_ip: str = Field(
-        default="10/60,100/3600",
-        validation_alias=AliasChoices("RATE_LIMIT_INTERNAL_JOB_IP"),
-    )
     rate_limit_authenticated_get_user: str = Field(
         default="120/60",
         validation_alias=AliasChoices("RATE_LIMIT_AUTHENTICATED_GET_USER"),
@@ -218,7 +214,7 @@ class Settings(BaseSettings):
     apns_private_key: SecretStr | None = None
     apns_token_encryption_key: SecretStr | None = None
     apns_topic: str = "ca.gustapp.ios"
-    combined_worker_enabled: bool = False
+    combined_worker_enabled: bool = True
 
     openrouter_transcription_url: str = Field(
         default="https://openrouter.ai/api/v1/audio/transcriptions",
@@ -273,10 +269,6 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("RESEND_FROM_EMAIL"),
     )
-    internal_job_shared_secret: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("INTERNAL_JOB_SHARED_SECRET"),
-    )
     reminder_batch_size: int = Field(
         default=50,
         validation_alias=AliasChoices("REMINDER_BATCH_SIZE"),
@@ -288,35 +280,6 @@ class Settings(BaseSettings):
     reminder_request_timeout_seconds: float = Field(
         default=10.0,
         validation_alias=AliasChoices("REMINDER_REQUEST_TIMEOUT_SECONDS"),
-    )
-    pushover_notifications_enabled: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("PUSHOVER_NOTIFICATIONS_ENABLED"),
-    )
-    pushover_app_token: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("PUSHOVER_APP_TOKEN"),
-    )
-    pushover_subscription_url: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("PUSHOVER_SUBSCRIPTION_URL"),
-    )
-    pushover_credential_encryption_key: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("PUSHOVER_CREDENTIAL_ENCRYPTION_KEY"),
-    )
-    # Retired keys, still accepted for decryption while a key rotation is in progress.
-    pushover_previous_credential_encryption_keys: Annotated[tuple[str, ...], NoDecode] = Field(
-        default=(),
-        validation_alias=AliasChoices("PUSHOVER_PREVIOUS_CREDENTIAL_ENCRYPTION_KEYS"),
-    )
-    pushover_api_url: str = Field(
-        default="https://api.pushover.net/1",
-        validation_alias=AliasChoices("PUSHOVER_API_URL"),
-    )
-    pushover_request_timeout_seconds: float = Field(
-        default=10.0,
-        validation_alias=AliasChoices("PUSHOVER_REQUEST_TIMEOUT_SECONDS"),
     )
 
     @model_validator(mode="after")
@@ -358,7 +321,6 @@ class Settings(BaseSettings):
         "trusted_hosts",
         "extra_allowed_origins",
         "extraction_provider_order",
-        "pushover_previous_credential_encryption_keys",
         mode="before",
     )
     @classmethod

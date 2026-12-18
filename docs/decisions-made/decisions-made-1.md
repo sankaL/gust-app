@@ -1,5 +1,10 @@
 # Decisions Made
 
+## 2026-12-18 14:38 EST
+
+- **Fixed iOS recording finalization bug (`GustRecorder.swift`):** `GustRecorder.start()` computed `activeFolder` via `URL.appendingPathComponent(_:)` *before* creating the directory on disk (`hasDirectoryPath == false`), whereas `stopForFinalization()` computed `folder` *after* the directory existed (`hasDirectoryPath == true`, trailing slash). In Swift `Foundation.URL`, those two URLs are not equal, so `guard folder == activeFolder` threw `signInRequired` before `interrupt()` could stop `AVAudioEngine`, leaving the mic running and hiding the active draft from `Saved recordings`. Fixed by passing `isDirectory: true` consistently in `directory(_:_:)`, checking explicit `activeOwner == owner` in `stopForFinalization()`, closing `AVAudioFile` explicitly on iOS 18+, and reconciling `recordingState()` on stop error in `useNativeRecorder.ts`.
+- **Completed Railway combined-worker cutover and iOS-only retirement:** Set `COMBINED_WORKER_ENABLED=true` on Railway `task-reminder-cron` (now the default in `Settings`), deleted Railway `digest-daily-cron`, `digest-weekly-cron`, and `frontend` services along with Pushover and `INTERNAL_JOB_SHARED_SECRET` env vars, and removed Pushover backend/frontend code, `/internal/reminders`, legacy `deploy/*-cron/` wrappers, desktop routes/components/hooks, `LandingRoute`, `gsap`, `@dnd-kit/react`, and `vite-plugin-pwa`. Kept Alembic migration history (`0001..0021`) and `notification_preferences` Pushover DB columns intact for a safe rollback window, and preserved the local Docker dev stack (`Makefile`).
+
 ## 2026-12-18 09:30 EST
 
 - Updated Settings → AI & Voice model lineup and defaults per owner request, removing the `ENABLE_MUSE_EXTRACTION` env gate so all OpenRouter models are selectable directly from the UI without extra feature flags.

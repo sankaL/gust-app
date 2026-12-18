@@ -795,16 +795,7 @@ class TaskService:
     ) -> None:
         preferences = get_notification_preferences(connection, user_id=user_id)
         apple = get_installation(connection, user_id) if ApplePush(settings).available else None
-        should_notify = (
-            apple.task_alerts
-            if apple is not None
-            else (
-                settings.pushover_notifications_enabled
-                and preferences.pushover_enabled
-                and preferences.pushover_task_reminders_enabled
-                and bool(preferences.pushover_user_key_encrypted)
-            )
-        )
+        should_notify = bool(apple is not None and apple.task_alerts)
         if not should_notify or (task.reminder_at is None and task.reminder_date is None):
             cancel_reminder(connection, user_id=user_id, task_id=task.id)
             return

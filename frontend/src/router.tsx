@@ -61,9 +61,5 @@ export const router = createBrowserRouter([
         element: <SettingsRoute />
       }
     ]
-  },
-  ...(import.meta.env.MODE === 'ios' ? [] : [{
-    path: '/desktop/*',
-    lazy: () => import('./desktopRoutes').then((module) => ({ Component: module.DesktopRoutes })),
-  }])
+  }
 ])

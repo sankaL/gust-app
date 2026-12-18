@@ -1,66 +1,57 @@
 # Gust — Production Deployment Guide
 
-Last updated: 2026-12-17
+Last updated: 2026-12-18
 
 ## Production Topology
 
+Gust runs as a private iPhone-only Capacitor/Swift app (`ca.gustapp.ios`) backed by Railway and Supabase Postgres:
+
 | Component | Host | Domain / Schedule | Notes |
 |---|---|---|---|
-| Frontend (Vite React PWA) | **Cloudflare Pages** (`gust-frontend`) | `https://gustapp.ca`, `https://www.gustapp.ca` | Static `dist/` with SPA fallback (`frontend/public/_redirects`). Old Railway `frontend` service is stopped (`active=0`) and kept only as an emergency rollback target. Scheduled for retirement after the signed personal iOS build completes verification. |
-| Backend API (FastAPI) | **Railway** (`gust-prod` / `backend`) | `https://api.gustapp.ca` | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.json`). Runs with `sleepApplication=true` and `DB_NULL_POOL=true`. |
-| Task Reminder Cron | **Railway** (`gust-prod` / `task-reminder-cron`) | `*/5 * * * *` UTC | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.task-reminder-cron.json`). Executes `/app/.venv/bin/python -m app.ops.run_reminders --mode scheduled` directly against Postgres so it does **not** wake the `backend` web service. Runs task reminders only while `COMBINED_WORKER_ENABLED=false`; takes over APNs, Eastern-time daily/weekly email briefs, and daily retention once `COMBINED_WORKER_ENABLED=true`. |
-| Daily Digest Cron | **Railway** (`gust-prod` / `digest-daily-cron`) | Daily UTC | `deploy/digest-daily-cron` curls `POST /internal/reminders/run?mode=daily`. |
-| Weekly Digest Cron | **Railway** (`gust-prod` / `digest-weekly-cron`) | Weekly UTC | `deploy/digest-weekly-cron` curls `POST /internal/reminders/run?mode=weekly`. |
+| iOS App (Capacitor 9 + Swift) | Installed directly via Xcode (`DEVELOPMENT_TEAM=9ZM85TW35D`) | Connects to `https://api.gustapp.ca` | Native Keychain session transport (`GustTransport`), segmented on-device recording (`GustRecorder`), background uploads (`GustBackgroundUpload`), and Apple Push (APNs). |
+| Backend API (FastAPI) | **Railway** (`gust-prod` / `backend`) | `https://api.gustapp.ca` | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.json`). Runs with `sleepApplication=true` and `DB_NULL_POOL=true`. Also hosts Muse MCP at `https://api.gustapp.ca/mcp`. |
+| Combined Scheduled Worker | **Railway** (`gust-prod` / `task-reminder-cron`) | `*/5 * * * *` UTC | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.task-reminder-cron.json`). Runs `/app/.venv/bin/python -m app.ops.run_reminders --mode scheduled` directly against Postgres with `COMBINED_WORKER_ENABLED=true` (handles APNs task alerts, Eastern-time daily/weekly email & APNs digests, retry payload expiry, and daily 4 AM ET retention cleanup without waking `backend`). |
 | DB Keepalive Cron | **Railway** (`gust-prod` / `db-keepalive`) | `17 */6 * * *` UTC | `deploy/db-keepalive` pings Supabase Postgres directly via `psql`. |
+
+Retired services (removed 2026-12-18):
+- Railway `frontend`, `digest-daily-cron`, and `digest-weekly-cron`
+- Pushover notifications, `/internal/reminders` HTTP trigger, desktop web workspace, public landing page, and PWA service worker
+- Cloudflare Pages `gust-frontend` and web-only DNS records (`gustapp.ca`, `www.gustapp.ca`) — delete manually in Cloudflare Dashboard while keeping `api.gustapp.ca` and Resend email DNS records
 
 ---
 
-## 1. Deploying Frontend Changes (Cloudflare Pages)
+## 1. Building & Installing the iOS App
 
-Cloudflare Pages hosts the `frontend/dist` build under project **`gust-frontend`**.
+Requires Node 24 (`@capacitor/cli@9.2.0` requires Node `>=24.0.0`) and Xcode signed with Team `9ZM85TW35D`:
 
-### Build & Deploy via Wrangler (CLI)
-
-1. Ensure the production `VITE_*` build variables are exported (values match the `gust-prod` frontend config; never commit secrets):
-   - `VITE_API_BASE_URL=https://api.gustapp.ca`
-   - `VITE_GUST_DEV_MODE=false`
-   - `VITE_ADMIN_EMAIL=<admin email>`
-2. Build and upload `dist/`:
-   ```bash
-   cd frontend
-   VITE_API_BASE_URL=https://api.gustapp.ca \
-   VITE_GUST_DEV_MODE=false \
-   VITE_ADMIN_EMAIL="<admin-email>" \
-   npm run build
-
-   CLOUDFLARE_ACCOUNT_ID="4c9ede46412a1d5b68301dfc9665b9d5" \
-   CLOUDFLARE_API_TOKEN="<cf-pages-token>" \
-   npx wrangler pages deploy dist --project-name=gust-frontend --branch=main
-   ```
-   *(Optional: to enable automatic deploys on push to `main`, connect `sankaL/gust-app` to the `gust-frontend` project in the Cloudflare Pages dashboard with root directory `frontend`, build command `npm run build`, output directory `dist`, and the three `VITE_*` build variables above.)*
-
-### Verify Frontend
 ```bash
-curl -fsS -o /dev/null -w "gustapp.ca HTTP %{http_code}\n" https://gustapp.ca/
-curl -fsS -o /dev/null -w "www.gustapp.ca HTTP %{http_code}\n" https://www.gustapp.ca/
+cd frontend
+VITE_GUST_DEV_MODE=false VITE_API_BASE_URL=https://api.gustapp.ca npm run sync:ios
+
+xcodebuild -project ios/App/App.xcodeproj \
+  -scheme App \
+  -configuration Debug \
+  -destination 'id=<IPHONE_UDID>' \
+  -derivedDataPath /tmp/gust-ios-derived \
+  DEVELOPMENT_TEAM=9ZM85TW35D \
+  -allowProvisioningUpdates \
+  build
+
+xcrun devicectl device install app --device <IPHONE_UDID> \
+  /tmp/gust-ios-derived/Build/Products/Debug-iphoneos/App.app
 ```
 
 ---
 
-## 2. Deploying Backend & Cron Changes (Railway)
+## 2. Deploying Backend & Scheduled Worker Changes (Railway)
 
-### Automatic Deploy (GitHub Actions)
-- Pushing or merging to `main` triggers `.github/workflows/ci.yml`.
-- When CI succeeds on `main`, `.github/workflows/railway-prod-deploy.yml` runs `scripts/prod/deploy-railway-prod.sh`, which deploys:
-  1. `backend` (runs `alembic upgrade head` in `preDeployCommand`, then starts Uvicorn)
-  2. `task-reminder-cron` (rebuilt from `/backend` using `backend/railway.task-reminder-cron.json`)
-  3. `digest-daily-cron`
-  4. `digest-weekly-cron`
-- It intentionally skips Railway `frontend` by default so the retired Railway frontend container stays stopped (`active=0`).
+### Automatic Deploy
+- Pushing to `main` triggers Railway's GitHub auto-deploy for `backend` (runs `alembic upgrade head` in `preDeployCommand`, then starts Uvicorn) and `task-reminder-cron` (rebuilt from `/backend` using `backend/railway.task-reminder-cron.json`).
+- CI (`.github/workflows/ci.yml`) validates frontend lint/test/build and backend ruff/pytest/alembic heads on every push and PR.
 
 ### Manual Deploy (Railway CLI)
 ```bash
-# Deploy all default Railway services (backend + crons, excluding retired Railway frontend)
+# Deploy backend + combined scheduled worker
 bash scripts/prod/deploy-railway-prod.sh
 
 # Or deploy a single service
@@ -68,14 +59,13 @@ bash scripts/prod/deploy-railway-prod.sh backend
 bash scripts/prod/deploy-railway-prod.sh task-reminder-cron
 ```
 
-### Verify Backend & Direct-DB Reminder Cron
+### Verify Backend & Combined Worker
 ```bash
 # 1. Verify API health (wakes backend cleanly if sleeping)
 curl -fsS https://api.gustapp.ca/health
 
-# 2. Verify recent 5-min reminder cron runs exited cleanly (status EXITED)
-railway cron list --project beee81ab-cf45-47ce-9289-d8a09a9984c2 \
-  --environment production --service task-reminder-cron --limit 5
+# 2. Verify recent 5-min combined worker runs exited cleanly
+railway deployment list --service task-reminder-cron --environment production --limit 5
 ```
 
 ---
@@ -83,5 +73,4 @@ railway cron list --project beee81ab-cf45-47ce-9289-d8a09a9984c2 \
 ## 3. Cost & App Sleeping Guardrails
 
 - **Keep `DB_NULL_POOL=true` on Railway `backend` and `task-reminder-cron`:** Without `NullPool`, SQLAlchemy holds idle Postgres connections open with `keepalives_idle=60`, which resets Railway's 10-minute idle timer and prevents `backend` from sleeping.
-- **Keep `task-reminder-cron` calling Postgres directly:** Do not point `task-reminder-cron` back at `POST /internal/reminders/run?mode=task`; a 5-minute HTTP call permanently blocks App Sleeping on `backend`.
-- **Keep Railway `frontend` stopped:** Only pass `frontend` explicitly to `deploy-railway-prod.sh` (and flip Cloudflare DNS CNAMEs back to Railway) if performing an emergency rollback off Cloudflare Pages.
+- **Keep `task-reminder-cron` calling Postgres directly:** The combined worker executes `app.ops.run_reminders --mode scheduled` against Postgres directly so 5-minute ticks never wake the `backend` API service.

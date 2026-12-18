@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import secrets
 from typing import Annotated
 
 from fastapi import Depends, Request, Response
@@ -9,9 +8,7 @@ from app.core.concurrency import run_blocking
 from app.core.errors import (
     AuthEmailNotAllowedError,
     AuthRequiredError,
-    ConfigurationError,
     CsrfValidationError,
-    InternalJobAuthError,
     OriginValidationError,
 )
 from app.core.request_security import validate_browser_origin
@@ -39,9 +36,7 @@ from app.services.auth import (
 from app.services.capture import CaptureService
 from app.services.extraction import ClaudeExtractionService
 from app.services.group_service import GroupService
-from app.services.pushover import PushoverService
 from app.services.reminders import (
-    INTERNAL_JOB_SECRET_HEADER,
     ReminderWorkerService,
     ResendReminderService,
 )
@@ -117,22 +112,16 @@ def get_resend_reminder_service(settings: SettingsDep) -> ResendReminderService:
     return ResendReminderService(settings)
 
 
-def get_pushover_service(settings: SettingsDep) -> PushoverService:
-    return PushoverService(settings)
-
-
 def get_reminder_worker_service(
     settings: SettingsDep,
     resend_reminder_service: Annotated[
         ResendReminderService,
         Depends(get_resend_reminder_service),
     ],
-    pushover_service: Annotated[PushoverService, Depends(get_pushover_service)],
 ) -> ReminderWorkerService:
     return ReminderWorkerService(
         settings=settings,
         reminder_delivery_service=resend_reminder_service,
-        pushover_service=pushover_service,
     )
 
 
@@ -232,15 +221,3 @@ def require_csrf(
         raise OriginValidationError()
 
     return session_context
-
-
-def require_internal_job_secret(
-    request: Request,
-    settings: SettingsDep,
-) -> None:
-    if not settings.internal_job_shared_secret:
-        raise ConfigurationError("Internal reminder job configuration is missing.")
-
-    header_value = request.headers.get(INTERNAL_JOB_SECRET_HEADER) or ""
-    if not secrets.compare_digest(header_value, settings.internal_job_shared_secret):
-        raise InternalJobAuthError()

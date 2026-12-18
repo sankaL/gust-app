@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AppShell } from '../components/AppShell'
 import { NotificationsProvider } from '../components/Notifications'
-import { DEVICE_REDIRECT_OVERRIDE_KEY } from '../hooks/useDeviceRedirect'
 import { CompletedTasksRoute } from '../routes/CompletedTasksRoute'
 import { AppProviders } from '../providers'
 import { ManageGroupsRoute } from '../routes/ManageGroupsRoute'
@@ -34,8 +33,6 @@ function requestUrl(input: RequestInfo | URL) {
 }
 
 function renderTaskRoute(initialEntries: string[]) {
-  sessionStorage.setItem(DEVICE_REDIRECT_OVERRIDE_KEY, 'true')
-
   const router = createMemoryRouter(
     [
       {
@@ -75,8 +72,6 @@ function renderTaskRoute(initialEntries: string[]) {
 }
 
 function renderTaskRouteWithClient(initialEntries: string[], client: QueryClient) {
-  sessionStorage.setItem(DEVICE_REDIRECT_OVERRIDE_KEY, 'true')
-
   const router = createMemoryRouter(
     [
       {

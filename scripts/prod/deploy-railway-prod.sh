@@ -5,7 +5,6 @@ set -euo pipefail
 PROJECT_ID="${RAILWAY_PROJECT_ID:-beee81ab-cf45-47ce-9289-d8a09a9984c2}"
 ENVIRONMENT_NAME="${RAILWAY_ENVIRONMENT_NAME:-production}"
 BACKEND_HEALTH_URL="${BACKEND_HEALTH_URL:-https://api.gustapp.ca/health}"
-FRONTEND_URL="${FRONTEND_URL:-https://gustapp.ca}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-10}"
 MAX_POLLS="${MAX_POLLS:-60}"
 DRY_RUN="${DRY_RUN:-false}"
@@ -58,9 +57,6 @@ service_path() {
   case "$1" in
     backend) printf 'backend\n' ;;
     task-reminder-cron) printf 'backend\n' ;;
-    frontend) printf 'frontend\n' ;;
-    digest-daily-cron) printf 'deploy/digest-daily-cron\n' ;;
-    digest-weekly-cron) printf 'deploy/digest-weekly-cron\n' ;;
     db-keepalive) printf 'deploy/db-keepalive\n' ;;
     *) fail "Unknown service: $1" ;;
   esac
@@ -68,15 +64,13 @@ service_path() {
 
 service_uses_repository_root() {
   case "$1" in
-    backend|task-reminder-cron|frontend) printf 'true\n' ;;
+    backend|task-reminder-cron) printf 'true\n' ;;
     *) printf 'false\n' ;;
   esac
 }
 
 default_services() {
-  # Frontend is hosted on Cloudflare Pages (`gust-frontend`); pass `frontend`
-  # explicitly only for an emergency Railway rollback.
-  printf '%s\n' backend task-reminder-cron digest-daily-cron digest-weekly-cron
+  printf '%s\n' backend task-reminder-cron
 }
 
 parse_deployment_id() {
@@ -172,9 +166,6 @@ verify_live_endpoints() {
 
   log "Verifying backend health endpoint"
   curl -fsS "$BACKEND_HEALTH_URL" >/dev/null || fail "Backend health check failed at ${BACKEND_HEALTH_URL}"
-
-  log "Verifying frontend homepage"
-  curl -fsS "$FRONTEND_URL" >/dev/null || fail "Frontend reachability check failed at ${FRONTEND_URL}"
 
   if [[ "$MCP_VERIFY" == "true" ]]; then
     local mcp_status

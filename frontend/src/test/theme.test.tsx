@@ -67,7 +67,7 @@ describe('theme preference', () => {
 function renderAccountSheet(onLogout = vi.fn(), onClose = vi.fn()) {
   render(
     <ThemeProvider>
-      <AccountSheet open onClose={onClose} email="user@example.com" displayName="Gust User" initials="GU" isLoggingOut={false} canInstall={false} installLabel="Install" onInstall={vi.fn()} onCompletedTasks={vi.fn()} onSettings={vi.fn()} onDesktopMode={vi.fn()} onLogout={onLogout} />
+      <AccountSheet open onClose={onClose} email="user@example.com" displayName="Gust User" initials="GU" isLoggingOut={false} onCompletedTasks={vi.fn()} onSettings={vi.fn()} onLogout={onLogout} />
     </ThemeProvider>
   )
   return { onLogout }

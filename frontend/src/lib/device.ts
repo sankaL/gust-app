@@ -17,5 +17,5 @@ export function isMobilePhoneDevice(): boolean {
 
 /** Where a signed-in visitor lands when no specific destination was requested. */
 export function defaultSignedInPath(): string {
-  return isMobilePhoneDevice() ? '/tasks' : '/desktop'
+  return '/tasks'
 }

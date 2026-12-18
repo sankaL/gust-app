@@ -6,7 +6,7 @@ import { useAppShellActions } from '../components/AppShellActions'
 import { TaskScreenRefreshButton } from '../components/TaskScreenRefresh'
 import type { VirtualTaskItem } from '../components/VirtualTaskRows'
 import { listAllTasks, type TaskSummary } from '../lib/api'
-import { getTodayIsoDate } from '../lib/desktopData'
+import { getTodayIsoDate } from '../lib/dateUtils'
 import { formatRelativeDay } from '../lib/taskFormatters'
 import { refreshTaskScreenQueries, TASK_SCREEN_GC_TIME_MS, TASK_SCREEN_STALE_TIME_MS } from '../lib/taskScreenCache'
 

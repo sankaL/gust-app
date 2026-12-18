@@ -182,19 +182,6 @@ def test_unauthenticated_write_rate_limit_returns_429(app: FastAPI, client) -> N
     assert second.json()["error"]["code"] == "rate_limit_exceeded"
 
 
-def test_internal_job_rate_limit_returns_429(app: FastAPI, client) -> None:
-    middleware = _request_context_middleware(app)
-    app.state.settings.rate_limit_internal_job_ip = "1/60"
-    middleware.rate_limiter = RequestRateLimiter(app.state.settings)
-
-    first = client.post("/internal/reminders/run?mode=daily")
-    second = client.post("/internal/reminders/run?mode=daily")
-
-    assert first.status_code in {401, 403, 503}
-    assert second.status_code == 429
-    assert second.json()["error"]["code"] == "rate_limit_exceeded"
-
-
 def test_invalid_request_id_is_replaced(client) -> None:
     response = client.get("/health", headers={"X-Request-ID": "bad request id\nforged"})
 

@@ -28,14 +28,13 @@ import app.core.dependencies as dependencies_module
 import app.services.auth as auth_module
 import app.services.staging as staging_module
 from app.core.action_locks import user_action_lock
-from app.core.dependencies import get_auth_service, get_reminder_worker_service
+from app.core.dependencies import get_auth_service
 from app.core.middleware import RequestContextMiddleware
 from app.core.rate_limits import RequestRateLimiter
 from app.core.security import ACCESS_TOKEN_COOKIE, REFRESH_TOKEN_COOKIE, TokenBundle
 from app.db.engine import connection_scope
 from app.db.repositories import ensure_inbox_group, upsert_user
 from app.services.auth import AuthenticatedIdentity, AuthenticatedSession
-from app.services.reminders import INTERNAL_JOB_SECRET_HEADER, ReminderRunSummary
 
 USER_ID = "11111111-1111-1111-1111-111111111111"
 # The deliberately blocked request holds its call this long; the unrelated request must answer
@@ -386,38 +385,6 @@ def test_staging_queries_do_not_stall_other_requests(
     latency = _health_latency_while(
         client,
         lambda: client.get("/captures/pending-tasks"),
-        entered,
-    )
-
-    assert latency < RESPONSIVE_SECONDS
-
-
-def test_reminder_job_does_not_stall_other_requests(client: TestClient) -> None:
-    client.app.state.settings.internal_job_shared_secret = "job-secret"
-    entered = threading.Event()
-
-    class BlockingReminderWorker:
-        async def run_due_work(self, *, mode: str) -> ReminderRunSummary:
-            entered.set()
-            # Stands in for the worker's synchronous database calls.
-            time.sleep(BLOCKING_SECONDS)
-            return ReminderRunSummary(
-                mode=mode,
-                users_processed=0,
-                sent=0,
-                skipped_empty=0,
-                failed=0,
-                captures_deleted=0,
-            )
-
-    client.app.dependency_overrides[get_reminder_worker_service] = BlockingReminderWorker
-
-    latency = _health_latency_while(
-        client,
-        lambda: client.post(
-            "/internal/reminders/run?mode=task",
-            headers={INTERNAL_JOB_SECRET_HEADER: "job-secret"},
-        ),
         entered,
     )
 

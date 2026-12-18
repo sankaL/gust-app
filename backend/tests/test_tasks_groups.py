@@ -5,14 +5,19 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 
 import sqlalchemy as sa
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI
+from pydantic import SecretStr
 from starlette.testclient import TestClient
 
 from app.core.dependencies import get_auth_service
 from app.core.security import ACCESS_TOKEN_COOKIE
 from app.db.engine import connection_scope
-from app.db.repositories import ensure_inbox_group, update_notification_preferences, upsert_user
+from app.db.repositories import ensure_inbox_group, upsert_user
 from app.db.schema import groups, reminders, subtasks, tasks
+from app.services.apple_push import save_installation
 from app.services.auth import AuthenticatedIdentity
 
 USER_ID = "11111111-1111-1111-1111-111111111111"
@@ -41,6 +46,33 @@ class FakeAuthService:
 
 def _override_auth_service(app: FastAPI) -> None:
     app.dependency_overrides[get_auth_service] = lambda: FakeAuthService()
+
+
+def _enable_apple_push_alerts(app: FastAPI, client: TestClient, *, user_id: str = USER_ID) -> None:
+    del client
+    key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    settings = app.state.settings
+    settings.gust_dev_mode = False
+    settings.apns_team_id = "TESTTEAMID"
+    settings.apns_key_id = "TESTKEY_ID"
+    settings.apns_private_key = SecretStr(key.decode())
+    fernet_key = Fernet.generate_key().decode()
+    settings.apns_token_encryption_key = SecretStr(fernet_key)
+    encrypted_token = Fernet(fernet_key.encode()).encrypt(("a" * 64).encode()).decode()
+    with connection_scope(settings.database_url) as connection:
+        save_installation(
+            connection,
+            user_id,
+            values={
+                "token": encrypted_token,
+                "environment": "development",
+                "task_alerts": True,
+            },
+        )
 
 
 def _seed_user(client: TestClient, *, user_id: str = USER_ID, timezone_name: str = "UTC") -> str:
@@ -712,8 +744,8 @@ def test_update_task_does_not_reopen_a_sent_reminder_when_schedule_is_unchanged(
     app: FastAPI,
     client: TestClient,
 ) -> None:
-    app.state.settings.pushover_notifications_enabled = True
     headers = _authenticated_headers(app, client)
+    _enable_apple_push_alerts(app, client)
     group_id = _seed_group(client, user_id=USER_ID, name="Inbox Mirror")
     reminder_at = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0)
     task_id = _seed_task(
@@ -732,16 +764,6 @@ def test_update_task_does_not_reopen_a_sent_reminder_when_schedule_is_unchanged(
         scheduled_for=scheduled_for,
         status="sent",
     )
-    with connection_scope(client.app.state.settings.database_url) as connection:
-        update_notification_preferences(
-            connection,
-            user_id=USER_ID,
-            values={
-                "pushover_enabled": True,
-                "pushover_task_reminders_enabled": True,
-                "pushover_user_key_encrypted": "encrypted-user-key",
-            },
-        )
 
     response = client.patch(
         f"/tasks/{task_id}",
@@ -769,8 +791,8 @@ def test_update_task_moves_overdue_task_with_reminder_at_to_future(
     app: FastAPI,
     client: TestClient,
 ) -> None:
-    app.state.settings.pushover_notifications_enabled = True
     headers = _authenticated_headers(app, client)
+    _enable_apple_push_alerts(app, client)
     group_id = _seed_group(client, user_id=USER_ID, name="Overdue Group")
     past_date = date.today() - timedelta(days=3)
     past_reminder_at = datetime.combine(past_date, time(9, 30), tzinfo=UTC)
@@ -791,16 +813,6 @@ def test_update_task_moves_overdue_task_with_reminder_at_to_future(
         scheduled_for=scheduled_for,
         status="sent",
     )
-    with connection_scope(client.app.state.settings.database_url) as connection:
-        update_notification_preferences(
-            connection,
-            user_id=USER_ID,
-            values={
-                "pushover_enabled": True,
-                "pushover_task_reminders_enabled": True,
-                "pushover_user_key_encrypted": "encrypted-user-key",
-            },
-        )
 
     future_date = date.today() + timedelta(days=5)
     # Simulate the frontend moving the due date while passing the old reminder timestamp.
@@ -837,8 +849,8 @@ def test_update_task_moves_due_today_task_with_past_reminder_at_to_future(
     app: FastAPI,
     client: TestClient,
 ) -> None:
-    app.state.settings.pushover_notifications_enabled = True
     headers = _authenticated_headers(app, client)
+    _enable_apple_push_alerts(app, client)
     group_id = _seed_group(client, user_id=USER_ID, name="Today Group")
     today = date.today()
     # Reminder earlier today (in the past relative to now, or morning of today)
@@ -851,16 +863,6 @@ def test_update_task_moves_due_today_task_with_past_reminder_at_to_future(
         due_date_value=today,
         reminder_at_value=past_reminder_at,
     )
-    with connection_scope(client.app.state.settings.database_url) as connection:
-        update_notification_preferences(
-            connection,
-            user_id=USER_ID,
-            values={
-                "pushover_enabled": True,
-                "pushover_task_reminders_enabled": True,
-                "pushover_user_key_encrypted": "encrypted-user-key",
-            },
-        )
 
     future_date = today + timedelta(days=2)
     response = client.patch(

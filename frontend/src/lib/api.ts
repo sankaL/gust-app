@@ -634,16 +634,8 @@ export function updateExtractedTask(
 export type NotificationSettings = {
   email_daily_enabled: boolean
   email_weekly_enabled: boolean
-  pushover_enabled: boolean
-  pushover_task_reminders_enabled: boolean
-  pushover_daily_digest_enabled: boolean
-  pushover_weekly_digest_enabled: boolean
   date_only_reminder_time: string
   timezone: string
-  pushover_connected: boolean
-  pushover_user_key_hint: string | null
-  pushover_connection_error_code: string | null
-  pushover_available: boolean
 }
 
 export function getNotificationSettings(): Promise<NotificationSettings> {
@@ -651,26 +643,10 @@ export function getNotificationSettings(): Promise<NotificationSettings> {
 }
 
 export function updateNotificationSettings(
-  payload: Partial<Pick<NotificationSettings, 'email_daily_enabled' | 'email_weekly_enabled' | 'pushover_enabled' | 'pushover_task_reminders_enabled' | 'pushover_daily_digest_enabled' | 'pushover_weekly_digest_enabled' | 'date_only_reminder_time'>>,
+  payload: Partial<Pick<NotificationSettings, 'email_daily_enabled' | 'email_weekly_enabled' | 'date_only_reminder_time'>>,
   csrfToken: string
 ): Promise<NotificationSettings> {
   return apiRequest<NotificationSettings>('/settings/notifications', { method: 'PATCH', body: JSON.stringify(payload) }, csrfToken)
-}
-
-export function connectPushover(csrfToken: string, returnPath: '/settings' | '/desktop/settings'): Promise<{ subscription_url: string }> {
-  return apiRequest<{ subscription_url: string }>(`/settings/notifications/pushover/connect?return_path=${encodeURIComponent(returnPath)}`, { method: 'POST' }, csrfToken)
-}
-
-export function savePushoverKey(userKey: string, csrfToken: string): Promise<NotificationSettings> {
-  return apiRequest<NotificationSettings>('/settings/notifications/pushover/key', { method: 'PUT', body: JSON.stringify({ user_key: userKey }) }, csrfToken)
-}
-
-export function testPushover(csrfToken: string): Promise<void> {
-  return apiRequest<void>('/settings/notifications/pushover/test', { method: 'POST' }, csrfToken)
-}
-
-export function disconnectPushover(csrfToken: string): Promise<NotificationSettings> {
-  return apiRequest<NotificationSettings>('/settings/notifications/pushover', { method: 'DELETE' }, csrfToken)
 }
 
 export type AgentAccessLevel = 'read' | 'read_write'

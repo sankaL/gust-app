@@ -2,7 +2,6 @@ import { useEffect, useMemo } from 'react'
 import { Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 
 import { useAppShellController } from '../hooks/useAppShellController'
-import { useDeviceRedirect } from '../hooks/useDeviceRedirect'
 import { useShellSheets } from '../hooks/useShellSheets'
 import { gustNative, iosBuild } from '../lib/ios'
 import { useNotifications } from './Notifications'
@@ -14,13 +13,12 @@ import { CaptureSheet } from '../routes/capture/CaptureSheet'
 import { ReviewSheet } from '../routes/capture/ReviewSheet'
 import { useCaptureController } from '../routes/capture/useCaptureController'
 import { AppShellActionsContext, MobileShellContext } from './AppShellActions'
-import { AppShellLoading, BottomNavigation, ShellNotices } from './AppShellView'
+import { AppShellLoading, BottomNavigation } from './AppShellView'
 import { PortraitOrientationGuard } from './PortraitOrientationGuard'
 import { AccountSheet } from './shell/AccountSheet'
 import { TimezoneSyncGate } from './TimezoneSyncGate'
 
 export function AppShell() {
-  useDeviceRedirect()
   const location = useLocation()
   const controller = useAppShellController()
   const { sessionQuery } = controller
@@ -62,7 +60,6 @@ function SignedInShell({ controller, session }: { controller: ReturnType<typeof 
       <PortraitOrientationGuard />
       <MobileShellContext.Provider value={shellContext}>
         <div className="mx-auto flex min-h-screen w-full max-w-md flex-col px-5 pb-[calc(var(--safe-area-bottom)+9.5rem)]">
-          <ShellNotices showIosInstallHelp={controller.install.showIosInstallHelp} needRefresh={controller.needRefresh} offlineReady={controller.offlineReady} onUpdate={controller.update} />
           <AppShellActionsContext.Provider value={controller.shellActions}>
             <main key={pathname} className="animate-route-in flex-1"><Outlet /></main>
           </AppShellActionsContext.Provider>
@@ -89,12 +86,8 @@ function SignedInShell({ controller, session }: { controller: ReturnType<typeof 
           displayName={session.user?.display_name}
           initials={controller.accountInitials}
           isLoggingOut={controller.logout.isPending}
-          canInstall={controller.shouldShowInstallButton}
-          installLabel={controller.install.installPrompt !== null ? 'Install Gust app' : 'Add to Home Screen'}
-          onInstall={() => { sheets.closeSheet(); void controller.install.requestInstall() }}
           onCompletedTasks={controller.openCompletedTasks}
           onSettings={controller.openSettings}
-          onDesktopMode={controller.openDesktopMode}
           onLogout={() => controller.logout.mutate()}
         />
         <CaptureEditModal

@@ -1,4 +1,4 @@
-import { addDaysIso } from '../../lib/desktopData'
+import { addDaysIso } from '../../lib/dateUtils'
 
 const DAYS_BEFORE_TODAY = 1
 const DAYS_SHOWN = 7

@@ -12,7 +12,6 @@ from app.core.logging import configure_logging
 from app.core.settings import Settings, get_settings
 from app.db.engine import dispose_all_engines
 from app.db.migrations import check_required_revision
-from app.services.pushover import PushoverService
 from app.services.reminders import (
     DigestMode,
     ReminderRunSummary,
@@ -27,7 +26,6 @@ def run_reminders(
     service = ReminderWorkerService(
         settings=settings,
         reminder_delivery_service=ResendReminderService(settings),
-        pushover_service=PushoverService(settings),
     )
     try:
         if getattr(settings, "run_startup_checks", False):

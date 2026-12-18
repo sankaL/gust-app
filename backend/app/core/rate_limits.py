@@ -74,7 +74,6 @@ class RequestRateLimiter:
         self.authenticated_get_user = _parse_windows(settings.rate_limit_authenticated_get_user)
         self.public_get_ip = _parse_windows(settings.rate_limit_public_get_ip)
         self.unauthenticated_write_ip = _parse_windows(settings.rate_limit_unauthenticated_write_ip)
-        self.internal_job_ip = _parse_windows(settings.rate_limit_internal_job_ip)
         self.mcp_ip = _parse_windows(settings.rate_limit_mcp_ip)
         self.mcp_read_token = _parse_windows(settings.rate_limit_mcp_read_token)
         self.mcp_write_token = _parse_windows(settings.rate_limit_mcp_write_token)
@@ -249,13 +248,6 @@ class RequestRateLimiter:
             return RateLimitPolicy(
                 scope="mcp",
                 ip_windows=self.mcp_ip,
-                primary_subject="ip",
-            )
-
-        if path.startswith("/internal/reminders"):
-            return RateLimitPolicy(
-                scope="internal_job",
-                ip_windows=self.internal_job_ip,
                 primary_subject="ip",
             )
 

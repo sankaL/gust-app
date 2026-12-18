@@ -3,8 +3,6 @@ import { Link, useLocation } from 'react-router-dom'
 import { Bell, CheckCircle2, Folder, House, Plus, UserRound, type LucideIcon } from 'lucide-react'
 
 import { useMobileShell } from './AppShellActions'
-import { Button } from './Button'
-import { InlineNotice } from './ui/controls'
 import { useGlassRefraction } from './ui/LiquidGlass'
 
 type NavItem = { to: string; label: string; icon: LucideIcon; isActive: (pathname: string) => boolean }
@@ -131,25 +129,6 @@ export function BottomNavigation({ isAccountOpen, onAccount, onCapture }: {
         </div>
       </div>
     </nav>
-  )
-}
-
-export function ShellNotices({ showIosInstallHelp, needRefresh, offlineReady, onUpdate }: { showIosInstallHelp: boolean; needRefresh: boolean; offlineReady: boolean; onUpdate: () => void }) {
-  if (!showIosInstallHelp && !needRefresh && !offlineReady) return null
-  return (
-    <div className="space-y-2 pt-3">
-      {showIosInstallHelp ? (
-        <InlineNotice title="Install on iPhone">
-          Open Safari&apos;s Share menu, then choose <span className="font-semibold text-primary">Add to Home Screen</span> to install Gust.
-        </InlineNotice>
-      ) : null}
-      {needRefresh ? (
-        <InlineNotice title="Update ready" action={<Button variant="primary" size="sm" onClick={onUpdate}>Update</Button>}>
-          A newer build is available. Reload to update the app shell.
-        </InlineNotice>
-      ) : null}
-      {offlineReady ? <InlineNotice>App shell cached for faster launches.</InlineNotice> : null}
-    </div>
   )
 }
 

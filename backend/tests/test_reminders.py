@@ -12,15 +12,11 @@ from app.core.errors import ConfigurationError
 from app.db.engine import connection_scope
 from app.db.repositories import (
     create_capture,
-    create_reminder,
-    create_subtasks,
     create_task,
     ensure_inbox_group,
-    update_notification_preferences,
     upsert_user,
 )
 from app.db.schema import captures, digest_dispatches, tasks
-from app.services.pushover import PushoverSendResult
 from app.services.reminders import (
     DIGEST_TIMEZONE,
     DigestMode,
@@ -93,41 +89,6 @@ class FlakyReminderDeliveryService:
                 retryable=True,
             )
         return ReminderSendResult(provider_message_id="provider-msg-123")
-
-
-@dataclass
-class FakePushoverService:
-    is_enabled: bool = True
-    requests: list[dict[str, str]] = field(default_factory=list)
-
-    def decrypt_user_key(self, encrypted_key: str) -> str:
-        assert encrypted_key == "encrypted-user-key"
-        return "user-key"
-
-    def ensure_configured(self) -> None:
-        return None
-
-    async def send(
-        self,
-        *,
-        user_key: str,
-        title: str,
-        message: str,
-        url: str,
-        ttl_seconds: int,
-        html_enabled: bool,
-    ) -> PushoverSendResult:
-        self.requests.append(
-            {
-                "user_key": user_key,
-                "title": title,
-                "message": message,
-                "url": url,
-                "ttl_seconds": str(ttl_seconds),
-                "html_enabled": str(html_enabled),
-            }
-        )
-        return PushoverSendResult(request_id="push-request-123")
 
 
 def _seed_user_and_inbox(client) -> tuple[str, str]:
@@ -503,110 +464,6 @@ def test_digest_retries_failed_period_on_next_run(client) -> None:
     assert second_summary.sent == 1
     assert len(dispatch_rows) == 1
     assert dispatch_rows[0].status == "sent"
-
-
-def test_daily_digest_attempts_pushover_when_email_delivery_fails(client) -> None:
-    today_eastern = datetime.now(DIGEST_TIMEZONE).date()
-    _seed_open_task(client, title="Pay rent", due_date=today_eastern)
-    with connection_scope(client.app.state.settings.database_url) as connection:
-        update_notification_preferences(
-            connection,
-            user_id=USER_ID,
-            values={
-                "pushover_enabled": True,
-                "pushover_daily_digest_enabled": True,
-                "pushover_user_key_encrypted": "encrypted-user-key",
-            },
-        )
-
-    email_delivery = FakeReminderDeliveryService(mode="failure")
-    pushover = FakePushoverService()
-    worker = ReminderWorkerService(
-        settings=client.app.state.settings,
-        reminder_delivery_service=email_delivery,
-        pushover_service=pushover,
-    )
-
-    summary = asyncio.run(worker.run_due_work(mode="daily"))
-
-    with connection_scope(client.app.state.settings.database_url) as connection:
-        dispatch_rows = connection.execute(
-            sa.select(digest_dispatches.c.channel, digest_dispatches.c.status)
-        ).fetchall()
-
-    assert summary.failed == 1
-    assert len(email_delivery.requests) == 1
-    assert len(pushover.requests) == 1
-    push_request = pushover.requests[0]
-    assert push_request["html_enabled"] == "True"
-    assert "<b>DAILY BRIEF</b>" in push_request["message"]
-    assert "\n\n" in push_request["message"]
-    assert "DUE TODAY · 1" in push_request["message"]
-    assert "User:" not in push_request["message"]
-    assert "https://" not in push_request["message"]
-    assert {tuple(row) for row in dispatch_rows} == {("email", "failed"), ("pushover", "sent")}
-
-
-def test_task_reminder_opens_formatted_task_preview(client) -> None:
-    now = datetime.now(UTC).replace(microsecond=0)
-    _, inbox_id = _seed_user_and_inbox(client)
-    with connection_scope(client.app.state.settings.database_url) as connection:
-        task = create_task(
-            connection,
-            user_id=USER_ID,
-            group_id=inbox_id,
-            capture_id=None,
-            title="Review <Navigator>",
-            description="Compare N1.5 & alternatives",
-            needs_review=False,
-            due_date=now.date(),
-            reminder_at=None,
-            reminder_date=now.date(),
-            recurrence_frequency="weekly",
-            recurrence_interval=1,
-            recurrence_weekday=1,
-        )
-        create_subtasks(
-            connection,
-            user_id=USER_ID,
-            task_id=task.id,
-            titles=["Read notes", "Write summary"],
-        )
-        create_reminder(
-            connection,
-            user_id=USER_ID,
-            task_id=task.id,
-            scheduled_for=now - timedelta(seconds=1),
-        )
-        update_notification_preferences(
-            connection,
-            user_id=USER_ID,
-            values={
-                "pushover_enabled": True,
-                "pushover_task_reminders_enabled": True,
-                "pushover_user_key_encrypted": "encrypted-user-key",
-            },
-        )
-
-    pushover = FakePushoverService()
-    worker = ReminderWorkerService(
-        settings=client.app.state.settings,
-        reminder_delivery_service=FakeReminderDeliveryService(),
-        pushover_service=pushover,
-    )
-
-    summary = asyncio.run(worker.run_due_work(mode="task"))
-
-    assert summary.sent == 1
-    assert len(pushover.requests) == 1
-    request = pushover.requests[0]
-    assert request["url"] == f"http://frontend.test/tasks?group=all&task={task.id}"
-    assert request["html_enabled"] == "True"
-    assert "TASK PREVIEW" in request["message"]
-    assert "Review &lt;Navigator&gt;" in request["message"]
-    assert "Compare N1.5 &amp; alternatives" in request["message"]
-    assert "Weekly on Monday" in request["message"]
-    assert "Read notes" in request["message"]
 
 
 def test_reminder_worker_still_cleans_up_expired_captures_when_provider_unconfigured(

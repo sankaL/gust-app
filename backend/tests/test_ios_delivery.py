@@ -175,7 +175,7 @@ async def test_digest_summarize_validates_indices_and_falls_back_to_empty(
     assert await summarize(settings, "formatted", sections) == []
 
 
-def test_ai_settings_and_pushover_disconnect_preserve_apple_reminders(
+def test_ai_settings_and_notification_updates_preserve_apple_reminders(
     app: FastAPI, client: TestClient
 ):
     key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
@@ -288,8 +288,12 @@ def test_ai_settings_and_pushover_disconnect_preserve_apple_reminders(
         )
         assert pending_before == 1
 
-    disconnect = client.delete("/settings/notifications/pushover", headers=headers)
-    assert disconnect.status_code == 200
+    updated = client.patch(
+        "/settings/notifications",
+        json={"email_daily_enabled": False},
+        headers=headers,
+    )
+    assert updated.status_code == 200
 
     with connection_scope(settings.database_url) as connection:
         pending_after = connection.scalar(

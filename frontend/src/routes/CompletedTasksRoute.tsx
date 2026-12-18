@@ -9,7 +9,7 @@ import { useCompletedTaskRestore } from '../hooks/useCompletedTaskRestore'
 import { useCompletedTaskRouteQueries } from '../hooks/useTaskRouteQueries'
 import { useTaskListRouteState } from '../hooks/useTaskListRouteState'
 import type { TaskSummary } from '../lib/api'
-import { dedupeCompletedTasks } from '../lib/desktopData'
+import { dedupeCompletedTasks } from '../lib/dateUtils'
 import {
   refreshTaskScreenQueries,
 } from '../lib/taskScreenCache'

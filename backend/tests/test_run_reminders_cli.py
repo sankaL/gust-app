@@ -11,8 +11,8 @@ def test_run_reminders_cli_executes_mode_and_disposes_engines(monkeypatch, capsy
     disposed: list[bool] = []
 
     class _FakeWorker:
-        def __init__(self, *, settings, reminder_delivery_service, pushover_service) -> None:
-            del settings, reminder_delivery_service, pushover_service
+        def __init__(self, *, settings, reminder_delivery_service) -> None:
+            del settings, reminder_delivery_service
 
         async def run_due_work(self, *, mode: str) -> ReminderRunSummary:
             calls.append(mode)
@@ -24,7 +24,6 @@ def test_run_reminders_cli_executes_mode_and_disposes_engines(monkeypatch, capsy
     monkeypatch.setattr(run_reminders_mod, "configure_logging", lambda level: None)
     monkeypatch.setattr(run_reminders_mod, "ReminderWorkerService", _FakeWorker)
     monkeypatch.setattr(run_reminders_mod, "ResendReminderService", lambda s: object())
-    monkeypatch.setattr(run_reminders_mod, "PushoverService", lambda s: object())
     monkeypatch.setattr(run_reminders_mod, "dispose_all_engines", lambda: disposed.append(True))
 
     rc = run_reminders_mod.main(["--mode", "task"])

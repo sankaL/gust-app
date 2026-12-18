@@ -28,6 +28,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     private var onLimitReached: (@Sendable () -> Void)?
     private(set) var active: Draft?
     var activeEngine: AVAudioEngine? { engine }
+    private var activeOwner: UUID?
     private var activeFolder: URL?
     private var player: AVAudioPlayer?
     private var playerOwner: UUID?
@@ -35,14 +36,15 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
 
     private nonisolated func directory(_ owner: UUID, _ id: UUID? = nil) throws -> URL {
         var root = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                 appropriateFor: nil, create: true).appendingPathComponent("GustDrafts")
+                                 appropriateFor: nil, create: true)
+            .appendingPathComponent("GustDrafts", isDirectory: true)
         try files.createDirectory(at: root, withIntermediateDirectories: true,
                                   attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         var resources = URLResourceValues()
         resources.isExcludedFromBackup = true
         try root.setResourceValues(resources)
-        let ownerFolder = root.appendingPathComponent(owner.uuidString)
-        return id.map { ownerFolder.appendingPathComponent($0.uuidString) } ?? ownerFolder
+        let ownerFolder = root.appendingPathComponent(owner.uuidString, isDirectory: true)
+        return id.map { ownerFolder.appendingPathComponent($0.uuidString, isDirectory: true) } ?? ownerFolder
     }
 
     func saveText(owner: UUID, text: String, timezone: String) throws -> Draft {
@@ -91,6 +93,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
 
         engine = freshEngine
         active = draft
+        activeOwner = owner
         activeFolder = folder
         let generation: UInt64 = writer.withLock {
             recordingGeneration &+= 1
@@ -193,6 +196,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         }
         engine = nil
         active = nil
+        activeOwner = nil
         activeFolder = nil
 
         defer {
@@ -248,8 +252,8 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     /// can run off the main actor.
     func stopForFinalization(owner: UUID) throws -> UUID {
         guard let draft = active else { throw GustNativeError.recording }
+        guard activeOwner == owner else { throw GustNativeError.signInRequired }
         let folder = try directory(owner, draft.id)
-        guard folder == activeFolder else { throw GustNativeError.signInRequired }
         try interrupt()
         guard hasRecoverableAudio(at: folder) else { throw GustNativeError.recording }
         return draft.id
@@ -370,6 +374,9 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
                 guard buffer.frameLength > 0 else { throw GustNativeError.recording }
                 try destination.write(from: buffer)
             }
+        }
+        if #available(iOS 18, *) {
+            destination.close()
         }
     }
 
