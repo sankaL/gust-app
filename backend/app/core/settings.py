@@ -213,7 +213,6 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CAPTURE_RETENTION_DAYS"),
     )
     elevenlabs_api_key: SecretStr | None = None
-    enable_muse_extraction: bool = False
     apns_team_id: str | None = None
     apns_key_id: str | None = None
     apns_private_key: SecretStr | None = None
@@ -230,7 +229,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OPENROUTER_API_KEY"),
     )
     transcription_model: str = Field(
-        default="mistralai/voxtral-mini-transcribe-3-0",
+        default="elevenlabs/scribe-v2",
         validation_alias=AliasChoices("TRANSCRIPTION_MODEL"),
     )
     transcription_timeout_seconds: float = Field(

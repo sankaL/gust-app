@@ -34,7 +34,7 @@ LOCAL_ENV_DEFAULTS = {
     "CAPTURE_RETENTION_DAYS": "7",
     "OPENROUTER_TRANSCRIPTION_URL": "https://openrouter.ai/api/v1/audio/transcriptions",
     "OPENROUTER_API_KEY": "",
-    "TRANSCRIPTION_MODEL": "mistralai/voxtral-mini-transcribe-3-0",
+    "TRANSCRIPTION_MODEL": "elevenlabs/scribe-v2",
     "TRANSCRIPTION_TIMEOUT_SECONDS": "20",
     "EXTRACTION_MODEL": "anthropic/claude-haiku-5.5",
     "EXTRACTION_TIMEOUT_SECONDS": "10",

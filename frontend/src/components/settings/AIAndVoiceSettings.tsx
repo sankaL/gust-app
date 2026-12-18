@@ -16,11 +16,14 @@ const labels: Record<keyof AISelection, string> = {
 }
 
 const models: Record<string, string> = {
-  voxtral: 'Voxtral via OpenRouter',
-  elevenlabs: 'ElevenLabs Scribe v2',
-  claude: 'Claude via OpenRouter',
+  elevenlabs: 'ElevenLabs Scribe v3',
+  openrouter_scribe: 'ElevenLabs Scribe v2 via OpenRouter',
   muse: 'Muse Ember 1.1 via OpenRouter',
-  jev: 'Jev 1.14 via OpenRouter',
+  claude: 'Claude Haiku 5.5 via OpenRouter',
+  gpt_terra: 'GPT Terra Latest via OpenRouter',
+  jev: 'TypeSafe Jev via OpenRouter',
+  openai_decision: 'OpenAI GPT-6 Luna Decisions',
+  gemini_decision: 'Google Gemini Decision 2',
   extractor: 'Use the extraction model',
   formatted: 'Formatted task list',
 }
@@ -56,7 +59,7 @@ export function AIAndVoiceSettings({ csrf }: { csrf?: string | null }) {
 
   return (
     <SettingsCard icon={Mic} title="AI & Voice">
-      <p className="text-sm text-on-surface-variant">Gust saves audio on this iPhone, then sends it for transcription. The selected models process the transcript and summarize enabled email briefs.</p>
+      <p className="text-sm text-on-surface-variant">Gust saves audio on this iPhone, then sends it for transcription. Direct ElevenLabs Scribe v3 automatically falls back to OpenRouter Scribe v2 if monthly credits run out.</p>
       {query.isLoading ? <div className="skeleton-shimmer h-28 rounded-card" aria-busy="true" /> : null}
       {query.isError ? <Button variant="secondary" size="sm" onClick={() => void query.refetch()}>Retry loading model settings</Button> : null}
       {query.data ? (Object.keys(labels) as Array<keyof AISelection>).map((job) => {

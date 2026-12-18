@@ -28,6 +28,10 @@ _QUOTA_ERROR_MARKERS = (
     "insufficient funds",
     "insufficient credit",
     "credit balance",
+    "credit limit",
+    "out of credits",
+    "not enough credits",
+    "remaining credits",
     "billing",
     "payment required",
     "quota",
@@ -70,7 +74,7 @@ def build_transcription_http_client(settings: Settings) -> httpx.AsyncClient:
 
 
 class OpenRouterTranscriptionService:
-    """Synchronous single-request transcription via OpenRouter (Voxtral Mini Transcribe 3)."""
+    """Synchronous single-request transcription via OpenRouter (ElevenLabs Scribe v2)."""
 
     provider_name = "openrouter"
 
@@ -301,7 +305,7 @@ class ElevenLabsTranscriptionService(OpenRouterTranscriptionService):
         return await client.post(
             "https://api.elevenlabs.io/v1/speech-to-text",
             headers={"xi-api-key": raw},
-            data={"model_id": "scribe_v2", "timestamps_granularity": "none"},
+            data={"model_id": "scribe_v3", "timestamps_granularity": "none"},
             files={"file": (_upload_filename(filename), audio_bytes, content_type)},
             timeout=self.settings.transcription_timeout_seconds,
         )

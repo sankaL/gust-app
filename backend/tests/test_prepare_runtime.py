@@ -101,7 +101,7 @@ def test_build_runtime_values_forwards_ai_provider_settings_from_root_env(
     runtime_values = module.build_runtime_values({"OPENROUTER_API_KEY": "local-key"}, ports)
 
     assert runtime_values["OPENROUTER_API_KEY"] == "local-key"
-    assert runtime_values["TRANSCRIPTION_MODEL"] == "mistralai/voxtral-mini-transcribe-3-0"
+    assert runtime_values["TRANSCRIPTION_MODEL"] == "elevenlabs/scribe-v2"
     assert runtime_values["EXTRACTION_MODEL"] == "anthropic/claude-haiku-5.5"
     assert "ANTHROPIC_API_KEY" not in runtime_values
     assert "ASSEMBLYAI_API_KEY" not in runtime_values

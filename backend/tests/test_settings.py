@@ -41,7 +41,7 @@ def test_alembic_database_url_prefers_migration_database_url(
     assert settings.alembic_database_url == "postgresql+psycopg://admin@db/admin"
 
 
-def test_ai_provider_defaults_use_voxtral_3_and_haiku_5_5(
+def test_ai_provider_defaults_use_openrouter_scribe_v2_and_haiku_5_5(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("APP_ENV", "test")
@@ -54,7 +54,7 @@ def test_ai_provider_defaults_use_voxtral_3_and_haiku_5_5(
     assert settings.extraction_model == "anthropic/claude-haiku-5.5"
     assert settings.extraction_base_url == "https://openrouter.ai/api"
     assert settings.extraction_provider_order == ("anthropic",)
-    assert settings.transcription_model == "mistralai/voxtral-mini-transcribe-3-0"
+    assert settings.transcription_model == "elevenlabs/scribe-v2"
     assert settings.extraction_timeout_seconds == 10.0
 
 

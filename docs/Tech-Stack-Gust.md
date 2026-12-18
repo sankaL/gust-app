@@ -33,7 +33,7 @@ The frontend talks only to the backend API. It does not call the database, trans
 | Migrations | Alembic | Standard schema migration workflow |
 | Auth provider | Supabase Auth with email + password (admin-created accounts) | Managed identity for a single-user-per-account app |
 | Database | Supabase Postgres | Managed Postgres with backups and hosted auth adjacency |
-| Transcription | Mistral Voxtral Mini Transcribe 3 via OpenRouter (`mistralai/voxtral-mini-transcribe-3-0`) | One synchronous request per recording; reuses the OpenRouter account |
+| Transcription | Direct ElevenLabs Scribe v3 (`scribe_v3`, default when `ELEVENLABS_API_KEY` is set) with automatic quota fallback to ElevenLabs Scribe v2 via OpenRouter (`elevenlabs/scribe-v2`) | Uses monthly direct ElevenLabs credits first, then falls back cleanly to OpenRouter |
 | Extraction | Claude Haiku 5.5 via OpenRouter's Anthropic-compatible API (official `anthropic` SDK), JSON-schema structured outputs | One OpenRouter key for all AI calls; thinking off, schema-constrained output |
 | Email | Resend | Simple transactional email API with idempotency support |
 | Hosting | Cloudflare Pages (frontend) + Railway (API and scheduled jobs) | Free static edge hosting for the SPA; sleeping API and cron containers on Railway |
@@ -345,7 +345,7 @@ Reason:
 
 ### Transcription
 
-Use OpenRouter's speech-to-text endpoint (`POST https://openrouter.ai/api/v1/audio/transcriptions`) with Mistral's Voxtral Mini Transcribe 3, model `mistralai/voxtral-mini-transcribe-3-0` (`TRANSCRIPTION_MODEL`). OpenRouter was chosen over a direct Mistral account so transcription bills to the existing OpenRouter key.
+Use direct ElevenLabs (`POST https://api.elevenlabs.io/v1/speech-to-text`, `model_id="scribe_v3"`) as the default iOS dictation provider when `ELEVENLABS_API_KEY` is configured, with automatic fallback on credit exhaustion (`quota_exceeded`) to OpenRouter's speech-to-text endpoint (`POST https://openrouter.ai/api/v1/audio/transcriptions`) using ElevenLabs Scribe v2 (`elevenlabs/scribe-v2`, `TRANSCRIPTION_MODEL`). Users can also choose OpenRouter Scribe v2 directly in Settings → AI & Voice.
 
 Local development and production both use the real provider. Dev mode changes
 authentication and local infrastructure behavior, but it does not mock transcription;

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from app.core.settings import Settings
 from app.db.repositories import DigestTaskRecord
 from app.services.extraction import ExtractionServiceError
-from app.services.openrouter_models import MUSE_MODEL, complete
+from app.services.openrouter_models import GPT_TERRA_MODEL, MUSE_MODEL, complete
 
 logger = logging.getLogger("gust.api")
 EASTERN = ZoneInfo("America/New_York")
@@ -35,10 +35,17 @@ async def summarize(settings: Settings, model: str, sections: list[Section]) -> 
     if model == "formatted" or not settings.openrouter_api_key:
         return []
     entries = [(section.title, task) for section in sections for task in section.tasks[:12]]
+    model_id = (
+        MUSE_MODEL
+        if model == "muse"
+        else GPT_TERRA_MODEL
+        if model == "gpt_terra"
+        else settings.extraction_model
+    )
     try:
         response = await complete(
             settings,
-            model=MUSE_MODEL if model == "muse" else settings.extraction_model,
+            model=model_id,
             system=(
                 "Select one to three distinct entries that best summarize this period. "
                 "Choose across relevant sections. Prioritize due and overdue tasks "

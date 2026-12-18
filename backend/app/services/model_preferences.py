@@ -17,10 +17,10 @@ from app.db.schema import ai_preferences
 class ModelSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    dictation: Literal["voxtral", "elevenlabs"] = "voxtral"
-    extraction: Literal["claude", "muse"] = "claude"
-    categorization: Literal["extractor", "jev"] = "extractor"
-    email_summary: Literal["muse", "claude", "formatted"] = "muse"
+    dictation: Literal["elevenlabs", "openrouter_scribe"] = "elevenlabs"
+    extraction: Literal["muse", "claude", "gpt_terra"] = "muse"
+    categorization: Literal["jev", "openai_decision", "gemini_decision", "extractor"] = "jev"
+    email_summary: Literal["muse", "claude", "gpt_terra", "formatted"] = "muse"
 
 
 def _has_openrouter(settings: Settings) -> bool:
@@ -33,14 +33,42 @@ def _has_elevenlabs(settings: Settings) -> bool:
     )
 
 
+def default_selection(settings: Settings) -> ModelSelection:
+    has_openrouter = _has_openrouter(settings)
+    has_elevenlabs = _has_elevenlabs(settings)
+    return ModelSelection(
+        dictation="elevenlabs" if has_elevenlabs else "openrouter_scribe",
+        extraction="muse",
+        categorization="jev" if has_openrouter else "extractor",
+        email_summary="muse" if has_openrouter else "formatted",
+    )
+
+
+def parse_stored_selection(raw: object, settings: Settings) -> ModelSelection:
+    if not isinstance(raw, dict):
+        return default_selection(settings)
+    normalized = dict(raw)
+    if normalized.get("dictation") == "voxtral":
+        normalized["dictation"] = "openrouter_scribe"
+    return ModelSelection.model_validate(normalized)
+
+
 def options(settings: Settings) -> dict[str, list[str]]:
     has_openrouter = _has_openrouter(settings)
+    has_elevenlabs = _has_elevenlabs(settings)
+    dictation_options = (["elevenlabs"] if has_elevenlabs else []) + (
+        ["openrouter_scribe"] if has_openrouter or not has_elevenlabs else []
+    )
     return {
-        "dictation": ["voxtral"] + (["elevenlabs"] if _has_elevenlabs(settings) else []),
-        "extraction": ["claude"]
-        + (["muse"] if settings.enable_muse_extraction and has_openrouter else []),
-        "categorization": ["extractor"] + (["jev"] if has_openrouter else []),
-        "email_summary": ["muse", "claude", "formatted"] if has_openrouter else ["formatted"],
+        "dictation": dictation_options,
+        "extraction": ["muse", "claude", "gpt_terra"],
+        "categorization": (
+            ["jev", "openai_decision", "gemini_decision"] if has_openrouter else []
+        )
+        + ["extractor"],
+        "email_summary": (
+            ["muse", "claude", "gpt_terra", "formatted"] if has_openrouter else ["formatted"]
+        ),
     }
 
 
@@ -51,8 +79,8 @@ def load_selection_in_connection(
         sa.select(ai_preferences.c.selection).where(ai_preferences.c.user_id == user_id)
     )
     if selection is None:
-        return ModelSelection(email_summary="muse" if _has_openrouter(settings) else "formatted")
-    return ModelSelection.model_validate(selection)
+        return default_selection(settings)
+    return parse_stored_selection(selection, settings)
 
 
 def load_selection(settings: Settings, user_id: str) -> ModelSelection:

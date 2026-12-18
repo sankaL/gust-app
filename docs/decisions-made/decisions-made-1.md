@@ -1,5 +1,12 @@
 # Decisions Made
 
+## 2026-12-18 09:30 EST
+
+- Updated Settings → AI & Voice model lineup and defaults per owner request, removing the `ENABLE_MUSE_EXTRACTION` env gate so all OpenRouter models are selectable directly from the UI without extra feature flags.
+- **Dictation:** Restricted choices to direct ElevenLabs Scribe v3 (`scribe_v3`, default when `ELEVENLABS_API_KEY` is set) and OpenRouter ElevenLabs Scribe v2 (`elevenlabs/scribe-v2`). When direct ElevenLabs hits `quota_exceeded` (monthly credits exhausted), iOS capture automatically falls back to OpenRouter Scribe v2; legacy stored `"voxtral"` selections normalize cleanly to `"openrouter_scribe"`.
+- **Task extraction & Email summary:** Set `meta/muse-ember-1.1` as the default for both, alongside `anthropic/claude-haiku-5.5` and `~openai/gpt-terra-latest` (plus `formatted` no-AI option for email summaries).
+- **Group assignment:** Set TypeSafe Jev (`~typesafe/jev-latest`) as the default Decisions API model, alongside `openai/gpt-6-luna-decisions`, `~google/gemini-decision-latest`, and `extractor` (reuse extraction model without a second call).
+
 ## 2026-12-17 23:48 EST
 
 - Implemented the full pre-enrollment Gust iOS foundation while waiting for Apple Developer enrollment confirmation, keeping production untouched (`COMBINED_WORKER_ENABLED=false`, Pushover/web clients compatible, and no legacy service/code deletions yet).

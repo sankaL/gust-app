@@ -119,8 +119,11 @@ async def test_jev_categorize_assigns_valid_choice_and_falls_back_to_inbox_on_in
         ),
     ]
 
+    seen_models: list[str] = []
+
     async def fake_post(self, url, **kwargs):
         assert url == "https://openrouter.ai/api/v1/decisions"
+        seen_models.append(kwargs["json"]["model"])
         return responses.pop(0)
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
@@ -134,7 +137,8 @@ async def test_jev_categorize_assigns_valid_choice_and_falls_back_to_inbox_on_in
         {"id": "grp-inbox", "name": "Inbox", "description": None},
         {"id": "grp-work", "name": "Work", "description": "Client projects"},
     ]
-    await categorize(settings, payload, groups, "grp-inbox")
+    await categorize(settings, payload, groups, "grp-inbox", model="openai/gpt-6-luna-decisions")
+    assert seen_models == ["openai/gpt-6-luna-decisions", "openai/gpt-6-luna-decisions"]
     assert payload.tasks[0].group_id == "grp-work"
     assert payload.tasks[0].top_confidence == pytest.approx(0.91)
     assert payload.tasks[1].group_id == "grp-inbox"
@@ -152,11 +156,16 @@ async def test_digest_summarize_validates_indices_and_falls_back_to_empty(
     )
     sections = [Section("Due today", [record])]
 
+    seen_summary_models: list[str] = []
+
     async def ok_complete(*args, **kwargs):
+        seen_summary_models.append(kwargs["model"])
         return '{"items": [0]}'
 
     monkeypatch.setattr("app.services.digest_email.complete", ok_complete)
     assert await summarize(settings, "muse", sections) == ["Due today · Send estimate"]
+    assert await summarize(settings, "gpt_terra", sections) == ["Due today · Send estimate"]
+    assert seen_summary_models == ["meta/muse-ember-1.1", "~openai/gpt-terra-latest"]
 
     async def bad_complete(*args, **kwargs):
         return '{"items": [99]}'
@@ -215,27 +224,40 @@ def test_ai_settings_and_pushover_disconnect_preserve_apple_reminders(
 
     initial = client.get("/settings/ai")
     assert initial.status_code == 200
-    assert initial.json()["dictation"] == "voxtral"
-    assert "jev" in initial.json()["options"]["categorization"]
+    initial_body = initial.json()
+    assert initial_body["dictation"] == "openrouter_scribe"
+    assert initial_body["extraction"] == "muse"
+    assert initial_body["categorization"] == "jev"
+    assert initial_body["email_summary"] == "muse"
+    assert initial_body["options"]["extraction"] == ["muse", "claude", "gpt_terra"]
+    assert initial_body["options"]["categorization"] == [
+        "jev",
+        "openai_decision",
+        "gemini_decision",
+        "extractor",
+    ]
+    assert initial_body["options"]["email_summary"] == ["muse", "claude", "gpt_terra", "formatted"]
 
     saved = client.put(
         "/settings/ai",
         json={
-            "dictation": "voxtral",
-            "extraction": "claude",
-            "categorization": "jev",
-            "email_summary": "muse",
+            "dictation": "openrouter_scribe",
+            "extraction": "gpt_terra",
+            "categorization": "gemini_decision",
+            "email_summary": "gpt_terra",
         },
         headers=headers,
     )
     assert saved.status_code == 200
-    assert saved.json()["categorization"] == "jev"
+    assert saved.json()["extraction"] == "gpt_terra"
+    assert saved.json()["categorization"] == "gemini_decision"
+    assert saved.json()["email_summary"] == "gpt_terra"
 
     rejected = client.put(
         "/settings/ai",
         json={
             "dictation": "elevenlabs",
-            "extraction": "claude",
+            "extraction": "muse",
             "categorization": "jev",
             "email_summary": "muse",
         },
@@ -385,3 +407,79 @@ def test_run_reminders_scheduled_failure_helper():
 
     assert _has_scheduled_failure({"task": {"sent": 1}, "daily": {"failed": True}}) is True
     assert _has_scheduled_failure({"task": {"sent": 1}}) is False
+
+
+@pytest.mark.asyncio
+async def test_elevenlabs_uses_scribe_v3_and_falls_back_to_openrouter_on_quota(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.services.capture import CaptureService
+    from app.services.model_preferences import ModelSelection, parse_stored_selection
+    from app.services.transcription import (
+        ElevenLabsTranscriptionService,
+        TranscriptionResult,
+        TranscriptionServiceError,
+    )
+
+    settings = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite://")
+    settings.elevenlabs_api_key = SecretStr("el-test-key")
+    settings.openrouter_api_key = "or-test-key"
+
+    # Legacy stored "voxtral" selection normalizes cleanly to openrouter_scribe.
+    legacy = parse_stored_selection(
+        {
+            "dictation": "voxtral",
+            "extraction": "claude",
+            "categorization": "extractor",
+            "email_summary": "muse",
+        },
+        settings,
+    )
+    assert legacy.dictation == "openrouter_scribe"
+
+    # Direct ElevenLabs posts scribe_v3.
+    seen_bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(request.content)
+        return httpx.Response(200, json={"text": "Buy coffee"})
+
+    direct = ElevenLabsTranscriptionService(settings, transport=httpx.MockTransport(handler))
+    res = await direct.transcribe(
+        audio_bytes=b"abc", filename="capture.m4a", content_type="audio/mp4"
+    )
+    assert res.transcript_text == "Buy coffee"
+    assert b'name="model_id"' in seen_bodies[0] and b"scribe_v3" in seen_bodies[0]
+
+    # When direct ElevenLabs hits quota_exceeded, iOS dictation falls back to OpenRouter Scribe v2.
+    async def quota_fail(self, **kwargs):
+        raise TranscriptionServiceError("quota", failure_reason="quota_exceeded")
+
+    monkeypatch.setattr(ElevenLabsTranscriptionService, "transcribe", quota_fail)
+
+    class _FallbackOpenRouter:
+        called = False
+
+        async def transcribe(self, **kwargs):
+            self.called = True
+            return TranscriptionResult(
+                transcript_text="Fallback transcript", provider="openrouter", latency_ms=12
+            )
+
+    fallback = _FallbackOpenRouter()
+    service = CaptureService(
+        settings=settings,
+        transcription_service=fallback,
+        extraction_service=SimpleNamespace(),
+        staging_service=SimpleNamespace(),
+    )
+    result = await service._transcribe_ios_audio(
+        capture_id="cap-1",
+        user_id="user-1",
+        selection=ModelSelection(dictation="elevenlabs"),
+        available_dictation=["elevenlabs", "openrouter_scribe"],
+        audio=b"audio",
+    )
+    assert fallback.called is True
+    assert result.transcript_text == "Fallback transcript"
+    assert result.provider == "openrouter"

@@ -56,6 +56,7 @@ from app.db.repositories import (
     update_capture,
 )
 from app.services.extraction import (
+    ClaudeExtractionService,
     ExtractionProviderAccountError,
     ExtractionRequest,
     ExtractionServiceError,
@@ -76,8 +77,15 @@ from app.services.model_preferences import (
     load_selection,
     load_selection_in_connection,
     options,
+    parse_stored_selection,
 )
-from app.services.openrouter_models import MuseExtractionService, categorize
+from app.services.openrouter_models import (
+    DECISION_MODELS,
+    GPT_TERRA_MODEL,
+    MUSE_MODEL,
+    OpenRouterChatExtractionService,
+    categorize,
+)
 from app.services.staging import StagingService
 from app.services.task_rules import (
     RecurrenceInput,
@@ -402,7 +410,7 @@ class CaptureService:
                     )
                 if not reserved and not retry_failed and capture.status == "pending_transcription":
                     return ReviewCaptureResult(capture.id, "transcription_failed", "", [])
-                selection = ModelSelection.model_validate(capture.ai_selection)
+                selection = parse_stored_selection(capture.ai_selection, self.settings)
                 if retry_failed:
                     selection = await self._refresh_unavailable_selection(user_id, selection)
                 return await self._process_ios_capture(
@@ -497,14 +505,13 @@ class CaptureService:
         if transcript is None:
             if audio is None or selection.dictation not in available["dictation"]:
                 raise InvalidConfigurationError("The selected dictation provider is unavailable.")
-            service = (
-                ElevenLabsTranscriptionService(self.settings)
-                if selection.dictation == "elevenlabs"
-                else self.transcription_service
-            )
             try:
-                result = await service.transcribe(
-                    audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
+                result = await self._transcribe_ios_audio(
+                    capture_id=capture.id,
+                    user_id=user_id,
+                    selection=selection,
+                    available_dictation=available["dictation"],
+                    audio=audio,
                 )
                 transcript = self._normalize_transcript_text(result.transcript_text)
                 await asyncio.to_thread(
@@ -526,16 +533,7 @@ class CaptureService:
         if selection.extraction not in available["extraction"]:
             raise InvalidConfigurationError("The selected extraction model is unavailable.")
         context = await self._load_extraction_context_async(user_id)
-        extractor = (
-            self
-            if selection.extraction == "claude"
-            else CaptureService(
-                settings=self.settings,
-                transcription_service=self.transcription_service,
-                extraction_service=MuseExtractionService(self.settings),
-                staging_service=self.staging_service,
-            )
-        )
+        extractor = self._extraction_capture_service(selection)
         extracted = await extractor._extract_for_staging_safely(
             user_id=user_id,
             capture_id=capture.id,
@@ -553,12 +551,14 @@ class CaptureService:
                 error_code="extraction_failed",
             )
             return ReviewCaptureResult(capture.id, "extraction_failed", transcript, [])
-        if selection.categorization == "jev":
+        decision_model = DECISION_MODELS.get(selection.categorization)
+        if decision_model is not None:
             await categorize(
                 self.settings,
                 extracted,
                 [self._group_context_payload(group) for group in context.groups],
                 context.inbox_group.id,
+                model=decision_model,
             )
         staged = await self._store_staged_tasks(
             user_id=user_id,
@@ -570,6 +570,55 @@ class CaptureService:
         )
         await self._finish_ios_capture(capture)
         return ReviewCaptureResult(capture.id, "ready_for_review", transcript, staged)
+
+    async def _transcribe_ios_audio(
+        self,
+        *,
+        capture_id: str,
+        user_id: str,
+        selection: ModelSelection,
+        available_dictation: list[str],
+        audio: bytes,
+    ) -> TranscriptionResult:
+        if selection.dictation != "elevenlabs":
+            return await self.transcription_service.transcribe(
+                audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
+            )
+        elevenlabs = ElevenLabsTranscriptionService(self.settings)
+        try:
+            return await elevenlabs.transcribe(
+                audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
+            )
+        except TranscriptionServiceError as exc:
+            if (
+                exc.failure_reason == "quota_exceeded"
+                and "openrouter_scribe" in available_dictation
+            ):
+                logger.warning(
+                    "elevenlabs_quota_fallback_to_openrouter",
+                    extra={
+                        "event": "elevenlabs_quota_fallback_to_openrouter",
+                        "capture_id": capture_id,
+                        "user_id": user_id,
+                    },
+                )
+                return await self.transcription_service.transcribe(
+                    audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
+                )
+            raise
+
+    def _extraction_capture_service(self, selection: ModelSelection) -> CaptureService:
+        if selection.extraction == "claude" or not isinstance(
+            self.extraction_service, ClaudeExtractionService
+        ):
+            return self
+        model = GPT_TERRA_MODEL if selection.extraction == "gpt_terra" else MUSE_MODEL
+        return CaptureService(
+            settings=self.settings,
+            transcription_service=self.transcription_service,
+            extraction_service=OpenRouterChatExtractionService(self.settings, model=model),
+            staging_service=self.staging_service,
+        )
 
     @blocking
     def _finish_ios_capture(self, capture: CaptureRecord) -> None:
@@ -1624,23 +1673,18 @@ class CaptureService:
                 )
                 selection = (
                     await self._refresh_unavailable_selection(
-                        user_id, ModelSelection.model_validate(updated.ai_selection)
+                        user_id, parse_stored_selection(updated.ai_selection, self.settings)
                     )
                     if updated.ai_selection
                     else None
                 )
                 extractor = self
-                if selection and selection.extraction == "muse":
-                    if "muse" not in options(self.settings)["extraction"]:
+                if selection is not None:
+                    if selection.extraction not in options(self.settings)["extraction"]:
                         raise InvalidConfigurationError(
                             "The selected extraction model is unavailable."
                         )
-                    extractor = CaptureService(
-                        settings=self.settings,
-                        transcription_service=self.transcription_service,
-                        extraction_service=MuseExtractionService(self.settings),
-                        staging_service=self.staging_service,
-                    )
+                    extractor = self._extraction_capture_service(selection)
                 extracted = await extractor._extract_for_staging_safely(
                     user_id=user_id,
                     capture_id=capture_id,
@@ -1661,12 +1705,16 @@ class CaptureService:
                         error_code="extraction_failed",
                     )
                     raise ExtractionFailedError()
-                if selection and selection.categorization == "jev" and context is not None:
+                decision_model = (
+                    DECISION_MODELS.get(selection.categorization) if selection is not None else None
+                )
+                if decision_model is not None and context is not None:
                     await categorize(
                         self.settings,
                         extracted,
                         [self._group_context_payload(g) for g in context.groups],
                         context.inbox_group.id,
+                        model=decision_model,
                     )
                 extracted_tasks = await self._store_staged_tasks(
                     user_id=user_id,

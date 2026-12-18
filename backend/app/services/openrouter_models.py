@@ -23,6 +23,12 @@ from app.services.extraction_models import ExtractionAlternativeGroup, Extractor
 
 logger = logging.getLogger("gust.api")
 MUSE_MODEL = "meta/muse-ember-1.1"
+GPT_TERRA_MODEL = "~openai/gpt-terra-latest"
+DECISION_MODELS: dict[str, str] = {
+    "jev": "~typesafe/jev-latest",
+    "openai_decision": "openai/gpt-6-luna-decisions",
+    "gemini_decision": "~google/gemini-decision-latest",
+}
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
@@ -63,7 +69,11 @@ async def complete(
         return _strip_json_fences(message)
 
 
-class MuseExtractionService(ClaudeExtractionService):
+class OpenRouterChatExtractionService(ClaudeExtractionService):
+    def __init__(self, settings: Settings, *, model: str = MUSE_MODEL) -> None:
+        super().__init__(settings)
+        self.model = model
+
     async def extract(self, *, request: ExtractionRequest) -> dict[str, object]:
         self.last_attempt_count = 1
         prompt = self.prompt_manager.get_user_prompt(
@@ -76,7 +86,7 @@ class MuseExtractionService(ClaudeExtractionService):
         try:
             result = await complete(
                 self.settings,
-                model=MUSE_MODEL,
+                model=self.model,
                 system=self.prompt_manager.get_system_prompt()
                 + "\nReturn JSON matching this schema:\n"
                 + json.dumps(_WirePayload.model_json_schema()),
@@ -110,8 +120,18 @@ class MuseExtractionService(ClaudeExtractionService):
             raise ExtractionServiceError("Extraction provider is unavailable.") from exc
 
 
+class MuseExtractionService(OpenRouterChatExtractionService):
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings, model=MUSE_MODEL)
+
+
 async def categorize(
-    settings: Settings, payload: ExtractorPayload, groups: list[dict[str, object]], inbox_id: str
+    settings: Settings,
+    payload: ExtractorPayload,
+    groups: list[dict[str, object]],
+    inbox_id: str,
+    *,
+    model: str = DECISION_MODELS["jev"],
 ) -> None:
     api_key = settings.openrouter_api_key.strip() if settings.openrouter_api_key else ""
     criteria = {
@@ -129,7 +149,7 @@ async def categorize(
                         "https://openrouter.ai/api/v1/decisions",
                         headers={"Authorization": f"Bearer {api_key}"},
                         json={
-                            "model": "typesafe/jev-1.14",
+                            "model": model,
                             "state": candidate.title[:200],
                             "questions": {
                                 "group": {

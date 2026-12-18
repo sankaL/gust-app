@@ -126,7 +126,7 @@ def test_transcription_sends_one_multipart_request_to_openrouter() -> None:
     assert str(request.url) == "https://openrouter.ai/api/v1/audio/transcriptions"
     assert request.headers["authorization"] == "Bearer openrouter-key"
     body = request.content
-    assert b'name="model"' in body and b"mistralai/voxtral-mini-transcribe-3-0" in body
+    assert b'name="model"' in body and b"elevenlabs/scribe-v2" in body
     assert b'filename="capture.webm"' in body
 
 
