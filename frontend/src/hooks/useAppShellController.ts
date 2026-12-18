@@ -111,7 +111,7 @@ export function useAppShellController() {
     shellActions,
     accountInitials,
     logout,
-    shouldShowInstallButton: !install.isStandalone && (install.installPrompt !== null || isIosDevice()),
+    shouldShowInstallButton: import.meta.env.MODE !== 'ios' && !install.isStandalone && (install.installPrompt !== null || isIosDevice()),
     openCompletedTasks,
     openSettings,
     openDesktopMode,

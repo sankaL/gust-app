@@ -1,14 +1,14 @@
 # Gust — Production Deployment Guide
 
-Last updated: 2026-12-15
+Last updated: 2026-12-17
 
 ## Production Topology
 
 | Component | Host | Domain / Schedule | Notes |
 |---|---|---|---|
-| Frontend (Vite React PWA) | **Cloudflare Pages** (`gust-frontend`) | `https://gustapp.ca`, `https://www.gustapp.ca` | Static `dist/` with SPA fallback (`frontend/public/_redirects`). Old Railway `frontend` service is stopped (`active=0`) and kept only as an emergency rollback target. |
+| Frontend (Vite React PWA) | **Cloudflare Pages** (`gust-frontend`) | `https://gustapp.ca`, `https://www.gustapp.ca` | Static `dist/` with SPA fallback (`frontend/public/_redirects`). Old Railway `frontend` service is stopped (`active=0`) and kept only as an emergency rollback target. Scheduled for retirement after the signed personal iOS build completes verification. |
 | Backend API (FastAPI) | **Railway** (`gust-prod` / `backend`) | `https://api.gustapp.ca` | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.json`). Runs with `sleepApplication=true` and `DB_NULL_POOL=true`. |
-| Task Reminder Cron | **Railway** (`gust-prod` / `task-reminder-cron`) | `*/5 * * * *` UTC | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.task-reminder-cron.json`). Executes `/app/.venv/bin/python -m app.ops.run_reminders --mode task` directly against Postgres so it does **not** wake the `backend` web service. |
+| Task Reminder Cron | **Railway** (`gust-prod` / `task-reminder-cron`) | `*/5 * * * *` UTC | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.task-reminder-cron.json`). Executes `/app/.venv/bin/python -m app.ops.run_reminders --mode scheduled` directly against Postgres so it does **not** wake the `backend` web service. Runs task reminders only while `COMBINED_WORKER_ENABLED=false`; takes over APNs, Eastern-time daily/weekly email briefs, and daily retention once `COMBINED_WORKER_ENABLED=true`. |
 | Daily Digest Cron | **Railway** (`gust-prod` / `digest-daily-cron`) | Daily UTC | `deploy/digest-daily-cron` curls `POST /internal/reminders/run?mode=daily`. |
 | Weekly Digest Cron | **Railway** (`gust-prod` / `digest-weekly-cron`) | Weekly UTC | `deploy/digest-weekly-cron` curls `POST /internal/reminders/run?mode=weekly`. |
 | DB Keepalive Cron | **Railway** (`gust-prod` / `db-keepalive`) | `17 */6 * * *` UTC | `deploy/db-keepalive` pings Supabase Postgres directly via `psql`. |

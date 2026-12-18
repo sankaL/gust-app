@@ -18,7 +18,9 @@ def test_run_reminders_cli_executes_mode_and_disposes_engines(monkeypatch, capsy
             calls.append(mode)
             return ReminderRunSummary(mode=mode, attempted=1, sent=1)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(run_reminders_mod, "get_settings", lambda: type("S", (), {"log_level": "INFO"})())
+    monkeypatch.setattr(
+        run_reminders_mod, "get_settings", lambda: type("S", (), {"log_level": "INFO"})()
+    )
     monkeypatch.setattr(run_reminders_mod, "configure_logging", lambda level: None)
     monkeypatch.setattr(run_reminders_mod, "ReminderWorkerService", _FakeWorker)
     monkeypatch.setattr(run_reminders_mod, "ResendReminderService", lambda s: object())

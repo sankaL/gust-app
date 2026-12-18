@@ -151,7 +151,7 @@ Railway's GitHub auto-deploy ships backend and frontend together when `main` cha
 5. Smoke checks from a terminal:
    - `POST /mcp` with no token → `401`, `WWW-Authenticate: Bearer …` with an **https** `resource_metadata` URL
    - `GET /.well-known/oauth-protected-resource/mcp` → `resource` is `https://api.gustapp.ca/mcp`
-   - `POST /mcp` with `Origin: https://example.com` → `403`
+   - `POST /mcp` with a valid token and `Origin: https://example.com` → `403` (without a token the bearer check answers first with `401`)
    - no `421` responses on `api.gustapp.ca` (a 421 means the MCP host allowlist does not match `MCP_PUBLIC_URL`)
    - optionally rerun the deploy script with `MCP_VERIFY=true`, which fails unless unauthenticated `POST /mcp` answers `401`
 6. In Gust Settings → Agent access: turn it on, generate a **Read only** 30-day token, and check it with the MCP Inspector (`npx @modelcontextprotocol/inspector`, Streamable HTTP, bearer header): `tools/list`, `get_context`, `list_tasks`. Revoke it and confirm the next call returns `401`.
@@ -171,6 +171,9 @@ SELECT grantee, table_name, string_agg(privilege_type, ',' ORDER BY privilege_ty
  WHERE table_name IN ('mcp_access_tokens', 'mcp_audit_events')
  GROUP BY 1, 2;
 -- gust_app_runtime: INSERT,SELECT,UPDATE on tokens; DELETE,INSERT,SELECT on audit; no anon/authenticated rows
+-- Production's default privileges also grant gust_app_runtime DELETE on tokens and UPDATE on audit;
+-- revoke them: REVOKE DELETE ON public.mcp_access_tokens FROM gust_app_runtime;
+--             REVOKE UPDATE ON public.mcp_audit_events FROM gust_app_runtime;  (done 2026-11-07)
 SELECT count(*) FROM users WHERE mcp_enabled;            -- 0 right after the migration
 ```
 
@@ -507,6 +510,37 @@ Runbook procedure at DST boundary:
 3. Trigger a manual dry run against `POST /internal/reminders/run?mode=daily` and `mode=weekly` with shared-secret auth.
 4. Confirm job logs show expected mode and non-error completion.
 5. Confirm one test user generates either `sent` or `skipped_empty` in `digest_dispatches` for the expected Eastern period.
+
+## iOS Capture Receipts, AI Settings, and Apple Push (`0021_ios_capture_delivery`)
+
+Revision `0021_ios_capture_delivery` (revising `0020_mcp_agent_access`) is additive and compatible with running web/Pushover clients while Apple Developer enrollment and iPhone verification are pending.
+
+Schema changes:
+
+- `captures`: adds nullable `client_capture_id`, `payload_fingerprint`, `ai_selection`, non-null `processing_finished` (`false` default), and unique index `uq_captures_owner_client_id (user_id, client_capture_id)`.
+- `digest_dispatches`: adds nullable `retry_payload` JSON column for idempotent email retries without regenerating AI summaries.
+- `ai_preferences`: new user-scoped table with forced RLS policy `ai_preferences_actor_rls` (`app.current_user_id` only).
+- `apple_installations`: new user-scoped table with forced RLS policy `apple_installations_actor_rls` (`app.current_user_id` or `app.internal_job`).
+- Both new tables revoke privileges from `PUBLIC`, `anon`, and `authenticated` and grant `SELECT, INSERT, UPDATE, DELETE` to `gust_app_runtime`.
+
+New environment variables (all fail closed when unset):
+
+- `ELEVENLABS_API_KEY` (optional; enables direct ElevenLabs Scribe v2 dictation choice in Settings → AI & Voice)
+- `ENABLE_MUSE_EXTRACTION` (default `false`; gates Muse Ember 1.1 extraction option)
+- `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_PRIVATE_KEY`, `APNS_TOKEN_ENCRYPTION_KEY`, `APNS_TOPIC` (default `ca.gustapp.ios`; required on `backend` and `task-reminder-cron` before connecting an iPhone for Apple push alerts)
+- `COMBINED_WORKER_ENABLED` (default `false`; keep `false` until the signed iPhone build is verified, then set `true` on `backend` and `task-reminder-cron` atomically while pausing `digest-daily-cron` and `digest-weekly-cron` so `POST /internal/reminders/run` returns `410` and the single 5-minute worker owns APNs, email digests, and retention)
+
+Rollout and verification order:
+
+1. Take a fresh Supabase backup before deploying `0021_ios_capture_delivery`.
+2. Deploy `backend` (which runs `alembic upgrade head` through `0021_ios_capture_delivery` with `SET LOCAL lock_timeout = '5s'`) and `task-reminder-cron` with `COMBINED_WORKER_ENABLED=false`.
+3. Immediately update Railway's `REQUIRED_ALEMBIC_REVISION` to `0021_ios_capture_delivery` on `backend` (and ensure `OPENROUTER_API_KEY` is present on `task-reminder-cron` before enabling the combined worker).
+4. Run `python scripts/prod/check-postgres-rls.py --database-url "$DATABASE_URL"` and confirm `notification_preferences`, `ai_preferences`, and `apple_installations` pass forced RLS, actor-policy, and `anon`/`authenticated` privilege-revoke verification.
+5. After Apple Developer enrollment and signed iPhone verification (lock-screen recording + real APNs test alert), enable `COMBINED_WORKER_ENABLED=true`, disable `digest-daily-cron` and `digest-weekly-cron`, and observe one daily brief and one Sunday weekly summary before deleting retired services.
+
+Rollback:
+
+- While `COMBINED_WORKER_ENABLED=false`, old cron services and Pushover remain unaffected. To roll back after cutover, pause `task-reminder-cron`, set `COMBINED_WORKER_ENABLED=false`, reconcile `digest_dispatches` and pending `reminders`, and re-enable the legacy cron services before dropping any APNs credentials.
 
 ## Pushover Credential Key Rotation
 

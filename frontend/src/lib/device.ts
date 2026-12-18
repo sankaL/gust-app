@@ -1,4 +1,5 @@
 export function isMobilePhoneDevice(): boolean {
+  if (import.meta.env.MODE === 'ios') return true
   if (typeof window === 'undefined') return false
 
   const ua = window.navigator.userAgent

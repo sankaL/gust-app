@@ -14,7 +14,7 @@ from app.core.errors import (
     GroupNotFoundError,
     InvalidTaskError,
 )
-from app.core.input_safety import MAX_TITLE_CHARS, sanitize_for_log, validate_plain_text
+from app.core.input_safety import MAX_TITLE_CHARS, validate_plain_text
 from app.core.settings import Settings
 from app.core.timing import timed_stage
 from app.db.engine import user_connection_scope
@@ -92,6 +92,8 @@ class StagingService:
         groups: list[GroupContextRecord],
         inbox_group: GroupRecord,
         user_timezone: str,
+        replace_pending: bool = False,
+        ios_routing: bool = False,
     ) -> StagingResult:
         """Store extracted tasks in staging table.
 
@@ -112,7 +114,20 @@ class StagingService:
         extracted_tasks: list[ExtractedTaskRecord] = []
 
         with user_connection_scope(self.settings.database_url, user_id=user_id) as connection:
+            previous = (
+                list_extracted_tasks(
+                    connection,
+                    user_id=user_id,
+                    capture_id=capture_id,
+                )
+                if replace_pending
+                else []
+            )
+            resolved = {row.title.casefold().strip() for row in previous if row.status != "pending"}
+            had_candidate_error = False
             for candidate in extracted_payload.tasks:
+                if candidate.title.casefold().strip() in resolved:
+                    continue
                 try:
                     # Resolve group
                     resolved_group = self._resolve_candidate_group(
@@ -120,10 +135,16 @@ class StagingService:
                         inbox_group=inbox_group,
                         groups_by_id=groups_by_id,
                         groups_by_name=groups_by_name,
+                        allow_alternative_fallback=not ios_routing,
                     )
 
                     # Determine if needs review based on confidence
-                    needs_review = candidate.top_confidence < 0.7
+                    if ios_routing:
+                        resolved_group, needs_review = self._ios_group(
+                            candidate, resolved_group, inbox_group
+                        )
+                    else:
+                        needs_review = candidate.top_confidence < 0.7
 
                     # Normalize task fields
                     recurrence_input = None
@@ -149,13 +170,13 @@ class StagingService:
                         )
                     except ValueError:
                         # Skip invalid tasks
+                        had_candidate_error = True
                         logger.warning(
                             "staging_task_normalization_failed",
                             extra={
                                 "event": "staging_task_normalization_failed",
                                 "user_id": user_id,
                                 "capture_id": capture_id,
-                                "task_title": sanitize_for_log(candidate.title),
                             },
                         )
                         continue
@@ -193,17 +214,27 @@ class StagingService:
                     extracted_tasks.append(extracted_task)
 
                 except Exception as exc:
+                    had_candidate_error = True
                     logger.warning(
                         "staging_task_creation_failed",
                         extra={
                             "event": "staging_task_creation_failed",
                             "user_id": user_id,
                             "capture_id": capture_id,
-                            "task_title": sanitize_for_log(candidate.title),
                             "error_type": type(exc).__name__,
                         },
                     )
                     continue
+
+            if replace_pending and (extracted_tasks or not had_candidate_error):
+                old_pending = [row.id for row in previous if row.status == "pending"]
+                if old_pending:
+                    delete_extracted_tasks_by_capture(
+                        connection,
+                        user_id=user_id,
+                        capture_id=capture_id,
+                        only_ids=old_pending,
+                    )
 
         logger.info(
             "staging_tasks_stored",
@@ -254,7 +285,7 @@ class StagingService:
             user_connection_scope(self.settings.database_url, user_id=user_id) as connection,
         ):
             extracted_task = get_extracted_task(
-                connection, user_id=user_id, extracted_task_id=extracted_task_id
+                connection, user_id=user_id, extracted_task_id=extracted_task_id, for_update=True
             )
             if extracted_task is None:
                 raise ExtractedTaskNotFoundError()
@@ -311,7 +342,10 @@ class StagingService:
             user_connection_scope(self.settings.database_url, user_id=user_id) as connection,
         ):
             extracted_task = get_extracted_task(
-                connection, user_id=user_id, extracted_task_id=extracted_task_id
+                connection,
+                user_id=user_id,
+                extracted_task_id=extracted_task_id,
+                for_update=True,
             )
             if extracted_task is None:
                 raise ExtractedTaskNotFoundError()
@@ -362,7 +396,10 @@ class StagingService:
         """
         with user_connection_scope(self.settings.database_url, user_id=user_id) as connection:
             extracted_task = get_extracted_task(
-                connection, user_id=user_id, extracted_task_id=extracted_task_id
+                connection,
+                user_id=user_id,
+                extracted_task_id=extracted_task_id,
+                for_update=True,
             )
             if extracted_task is None:
                 raise ExtractedTaskNotFoundError()
@@ -876,6 +913,7 @@ class StagingService:
         inbox_group: GroupRecord,
         groups_by_id: dict[str, GroupContextRecord],
         groups_by_name: dict[str, GroupContextRecord],
+        allow_alternative_fallback: bool = True,
     ) -> GroupContextRecord | None:
         """Resolve the best group for a candidate.
 
@@ -894,20 +932,38 @@ class StagingService:
 
         # Try group_name
         if candidate.group_name:
-            group = groups_by_name.get(candidate.group_name.lower())
+            group = groups_by_name.get(candidate.group_name.strip().lower())
             if group is not None:
                 return group
+
+        if not allow_alternative_fallback:
+            return None
 
         # Check alternative groups
         for alt in candidate.alternative_groups:
             if alt.group_id and alt.group_id in groups_by_id:
                 return groups_by_id[alt.group_id]
             if alt.group_name:
-                group = groups_by_name.get(alt.group_name.lower())
+                group = groups_by_name.get(alt.group_name.strip().lower())
                 if group is not None:
                     return group
 
         return None
+
+    @staticmethod
+    def _ios_group(
+        candidate: ExtractedTaskCandidate,
+        group: GroupRecord | None,
+        inbox: GroupRecord,
+    ) -> tuple[GroupRecord, bool]:
+        confidence = candidate.top_confidence
+        tied = any(
+            alt.confidence >= 0.5 and abs(confidence - alt.confidence) <= 0.100000001
+            for alt in candidate.alternative_groups
+        )
+        if group is None or confidence < 0.5 or tied:
+            return inbox, True
+        return group, confidence < 0.8
 
     def _has_tie(self, candidate: ExtractedTaskCandidate) -> bool:
         """Check if there's a tie in group confidence.

@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.input_safety import (
@@ -39,7 +39,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MIGRATION_DATABASE_URL"),
     )
     required_alembic_revision: str = Field(
-        default="0020_mcp_agent_access",
+        default="0021_ios_capture_delivery",
         validation_alias=AliasChoices("REQUIRED_ALEMBIC_REVISION"),
     )
     run_startup_checks: bool = Field(
@@ -212,6 +212,15 @@ class Settings(BaseSettings):
         default=7,
         validation_alias=AliasChoices("CAPTURE_RETENTION_DAYS"),
     )
+    elevenlabs_api_key: SecretStr | None = None
+    enable_muse_extraction: bool = False
+    apns_team_id: str | None = None
+    apns_key_id: str | None = None
+    apns_private_key: SecretStr | None = None
+    apns_token_encryption_key: SecretStr | None = None
+    apns_topic: str = "ca.gustapp.ios"
+    combined_worker_enabled: bool = False
+
     openrouter_transcription_url: str = Field(
         default="https://openrouter.ai/api/v1/audio/transcriptions",
         validation_alias=AliasChoices("OPENROUTER_TRANSCRIPTION_URL"),

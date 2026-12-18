@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Protocol, TypeVar
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
@@ -46,9 +47,9 @@ from app.db.repositories import (
     create_capture,
     create_subtasks,
     create_task,
-    delete_extracted_tasks_by_capture,
     ensure_inbox_group,
     get_capture,
+    get_client_capture,
     get_user,
     list_extracted_tasks,
     list_groups_with_recent_tasks,
@@ -70,6 +71,13 @@ from app.services.extraction_models import (
     ExtractedTaskCandidate,
     ExtractorPayload,
 )
+from app.services.model_preferences import (
+    ModelSelection,
+    load_selection,
+    load_selection_in_connection,
+    options,
+)
+from app.services.openrouter_models import MuseExtractionService, categorize
 from app.services.staging import StagingService
 from app.services.task_rules import (
     RecurrenceInput,
@@ -78,6 +86,7 @@ from app.services.task_rules import (
 )
 from app.services.task_service import TaskService
 from app.services.transcription import (
+    ElevenLabsTranscriptionService,
     TranscriptionResult,
     TranscriptionServiceError,
 )
@@ -322,6 +331,258 @@ class CaptureService:
             transcript_text=updated.transcript_text or "",
             extracted_tasks=extracted_tasks,
         )
+
+    def _prepare_ios_input(
+        self,
+        *,
+        recorded_at: datetime,
+        timezone: str,
+        audio: bytes | None,
+        text: str | None,
+    ) -> tuple[date, str | None, str]:
+        if (audio is None) == (text is None):
+            raise InvalidCaptureError()
+        normalized_text: str | None = None
+        if text is not None:
+            normalized_text = self._normalize_transcript_text(text)
+            if not normalized_text:
+                raise InvalidCaptureError("Text capture cannot be empty.")
+        recorded_date = self._recording_date(recorded_at, timezone)
+        if audio is not None:
+            try:
+                validate_audio_size(audio, max_bytes=self.settings.max_audio_upload_bytes)
+                validate_audio_content_type(
+                    "audio/mp4", allowed_content_types=self.settings.allowed_audio_content_types
+                )
+            except ValueError as exc:
+                raise InvalidCaptureError(str(exc)) from exc
+        fingerprint = hashlib.sha256(
+            f"{recorded_at.isoformat()}|{timezone}|{'text' if audio is None else 'audio'}|".encode()
+            + (audio if audio is not None else (normalized_text or "").encode())
+        ).hexdigest()
+        return recorded_date, normalized_text, fingerprint
+
+    async def create_ios_capture(
+        self,
+        *,
+        user_id: str,
+        client_id: str,
+        recorded_at: datetime,
+        timezone: str,
+        retry_failed: bool,
+        audio: bytes | None = None,
+        text: str | None = None,
+    ) -> ReviewCaptureResult:
+        """Reserve the owner's client ID before any paid work and recover by stage."""
+        recorded_date, text, fingerprint = self._prepare_ios_input(
+            recorded_at=recorded_at, timezone=timezone, audio=audio, text=text
+        )
+        try:
+            async with self._capture_lock(user_id=user_id, action="capture_ios"):
+                capture, reserved = await self._reserve_ios_capture(
+                    user_id=user_id, client_id=client_id, fingerprint=fingerprint, text=text
+                )
+                proposals = await self.staging_service.list_extracted_tasks(
+                    user_id=user_id, capture_id=capture.id, status="pending"
+                )
+                if (
+                    capture.processing_finished
+                    or proposals
+                    or capture.status in {"completed", "submitted"}
+                ):
+                    return ReviewCaptureResult(
+                        capture.id, capture.status, capture.transcript_text or "", proposals
+                    )
+                if not retry_failed and capture.status in {
+                    "transcription_failed",
+                    "extraction_failed",
+                }:
+                    return ReviewCaptureResult(
+                        capture.id, capture.status, capture.transcript_text or "", []
+                    )
+                if not reserved and not retry_failed and capture.status == "pending_transcription":
+                    return ReviewCaptureResult(capture.id, "transcription_failed", "", [])
+                selection = ModelSelection.model_validate(capture.ai_selection)
+                if retry_failed:
+                    selection = await self._refresh_unavailable_selection(user_id, selection)
+                return await self._process_ios_capture(
+                    capture, selection, audio, text, recorded_date, timezone
+                )
+        except ActionLockBusyError as exc:
+            raise RateLimitExceededError(
+                message="Another recording is processing. Try again shortly."
+            ) from exc
+
+    @staticmethod
+    def _recording_date(recorded_at: datetime, timezone: str) -> date:
+        try:
+            zone = ZoneInfo(timezone)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise InvalidCaptureError("Invalid recording timezone.") from exc
+        now = datetime.now(UTC)
+        if recorded_at.tzinfo is None or not now - timedelta(
+            days=30
+        ) <= recorded_at <= now + timedelta(minutes=5):
+            raise InvalidCaptureError("Recording date is outside the 30-day retry window.")
+        return recorded_at.astimezone(zone).date()
+
+    @blocking
+    def _reserve_ios_capture(
+        self, *, user_id: str, client_id: str, fingerprint: str, text: str | None
+    ) -> tuple[CaptureRecord, bool]:
+        available = options(self.settings)
+        with user_connection_scope(self.settings.database_url, user_id=user_id) as connection:
+            existing = get_client_capture(connection, user_id=user_id, client_capture_id=client_id)
+            if existing is not None:
+                if existing.payload_fingerprint != fingerprint:
+                    raise CaptureStateConflictError(
+                        "The saved capture differs from the original upload."
+                    )
+                return existing, False
+            selection = load_selection_in_connection(connection, self.settings, user_id)
+            if text is None and selection.dictation not in available["dictation"]:
+                raise InvalidConfigurationError("The selected dictation provider is unavailable.")
+            if selection.extraction not in available["extraction"]:
+                raise InvalidConfigurationError("The selected extraction model is unavailable.")
+            capture = create_capture(
+                connection,
+                user_id=user_id,
+                client_capture_id=client_id,
+                payload_fingerprint=fingerprint,
+                ai_selection=selection.model_dump(),
+                input_type="text" if text is not None else "voice",
+                status="ready_for_review" if text is not None else "pending_transcription",
+                transcript_text=text,
+                expires_at=datetime.now(UTC) + timedelta(days=self.settings.capture_retention_days),
+            )
+            return capture, True
+
+    @blocking
+    def _refresh_unavailable_selection(
+        self, user_id: str, stored: ModelSelection
+    ) -> ModelSelection:
+        available = options(self.settings)
+        if (
+            stored.dictation in available["dictation"]
+            and stored.extraction in available["extraction"]
+            and stored.categorization in available["categorization"]
+        ):
+            return stored
+        current = load_selection(self.settings, user_id)
+        return ModelSelection(
+            dictation=stored.dictation
+            if stored.dictation in available["dictation"]
+            else current.dictation,
+            extraction=stored.extraction
+            if stored.extraction in available["extraction"]
+            else current.extraction,
+            categorization=stored.categorization
+            if stored.categorization in available["categorization"]
+            else current.categorization,
+            email_summary=stored.email_summary,
+        )
+
+    async def _process_ios_capture(
+        self,
+        capture: CaptureRecord,
+        selection: ModelSelection,
+        audio: bytes | None,
+        text: str | None,
+        recorded_date: date,
+        timezone: str,
+    ) -> ReviewCaptureResult:
+        user_id = capture.user_id
+        transcript = capture.transcript_edited_text or capture.transcript_text or text
+        available = options(self.settings)
+        if transcript is None:
+            if audio is None or selection.dictation not in available["dictation"]:
+                raise InvalidConfigurationError("The selected dictation provider is unavailable.")
+            service = (
+                ElevenLabsTranscriptionService(self.settings)
+                if selection.dictation == "elevenlabs"
+                else self.transcription_service
+            )
+            try:
+                result = await service.transcribe(
+                    audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
+                )
+                transcript = self._normalize_transcript_text(result.transcript_text)
+                await asyncio.to_thread(
+                    self._save_transcript,
+                    user_id=user_id,
+                    capture_id=capture.id,
+                    transcript_text=transcript,
+                    transcription=result,
+                )
+            except Exception as exc:
+                reason, public_error = self._resolve_transcription_failure(exc)
+                await self._mark_capture_failure(
+                    user_id=user_id,
+                    capture_id=capture.id,
+                    status="transcription_failed",
+                    error_code=reason,
+                )
+                raise public_error from exc
+        if selection.extraction not in available["extraction"]:
+            raise InvalidConfigurationError("The selected extraction model is unavailable.")
+        context = await self._load_extraction_context_async(user_id)
+        extractor = (
+            self
+            if selection.extraction == "claude"
+            else CaptureService(
+                settings=self.settings,
+                transcription_service=self.transcription_service,
+                extraction_service=MuseExtractionService(self.settings),
+                staging_service=self.staging_service,
+            )
+        )
+        extracted = await extractor._extract_for_staging_safely(
+            user_id=user_id,
+            capture_id=capture.id,
+            transcript_text=transcript,
+            context=context,
+            recorded_date=recorded_date,
+            recorded_timezone=timezone,
+        )
+        if extracted is None or isinstance(extracted, Exception):
+            logger.warning("ios_capture_extraction_failed", extra={"capture_id": capture.id})
+            await self._mark_capture_failure(
+                user_id=user_id,
+                capture_id=capture.id,
+                status="extraction_failed",
+                error_code="extraction_failed",
+            )
+            return ReviewCaptureResult(capture.id, "extraction_failed", transcript, [])
+        if selection.categorization == "jev":
+            await categorize(
+                self.settings,
+                extracted,
+                [self._group_context_payload(group) for group in context.groups],
+                context.inbox_group.id,
+            )
+        staged = await self._store_staged_tasks(
+            user_id=user_id,
+            capture_id=capture.id,
+            extractor_payload=extracted,
+            ios_routing=True,
+            context=context,
+            user_timezone_override=timezone,
+        )
+        await self._finish_ios_capture(capture)
+        return ReviewCaptureResult(capture.id, "ready_for_review", transcript, staged)
+
+    @blocking
+    def _finish_ios_capture(self, capture: CaptureRecord) -> None:
+        with user_connection_scope(
+            self.settings.database_url, user_id=capture.user_id
+        ) as connection:
+            update_capture(
+                connection,
+                user_id=capture.user_id,
+                capture_id=capture.id,
+                status="ready_for_review",
+                processing_finished=True,
+            )
 
     async def create_text_capture(self, *, user_id: str, text: str) -> ReviewCaptureResult:
         normalized = self._normalize_transcript_text(text)
@@ -1189,14 +1450,16 @@ class CaptureService:
         capture_id: str,
         transcript_text: str,
         context: _ExtractionContext | None,
+        recorded_date: date | None = None,
+        recorded_timezone: str | None = None,
     ) -> ExtractorPayload | None:
         """Run guarded extraction; None means nothing to stage (failure already logged)."""
         if context is None or not transcript_text:
             return None
         extraction_request = ExtractionRequest(
             transcript_text=transcript_text,
-            user_timezone=context.timezone,
-            current_local_date=datetime.now(ZoneInfo(context.timezone)).date(),
+            user_timezone=recorded_timezone or context.timezone,
+            current_local_date=recorded_date or datetime.now(ZoneInfo(context.timezone)).date(),
             groups=[self._group_context_payload(group) for group in context.groups],
         )
         try:
@@ -1228,6 +1491,8 @@ class CaptureService:
         capture_id: str,
         transcript_text: str,
         context: _ExtractionContext | None,
+        recorded_date: date | None = None,
+        recorded_timezone: str | None = None,
     ) -> ExtractorPayload | Exception | None:
         """Like _extract_for_staging, but hands failures back for the caller to route."""
         try:
@@ -1236,6 +1501,8 @@ class CaptureService:
                 capture_id=capture_id,
                 transcript_text=transcript_text,
                 context=context,
+                recorded_date=recorded_date,
+                recorded_timezone=recorded_timezone,
             )
         except Exception as exc:
             return exc
@@ -1292,6 +1559,9 @@ class CaptureService:
         capture_id: str,
         extractor_payload: ExtractorPayload,
         context: _ExtractionContext,
+        replace_pending: bool = False,
+        ios_routing: bool = False,
+        user_timezone_override: str | None = None,
     ) -> list[ExtractedTaskRecord]:
         with timed_stage("capture.staging"):
             result = await self.staging_service.store_extracted_tasks(
@@ -1300,7 +1570,9 @@ class CaptureService:
                 extracted_payload=extractor_payload,
                 groups=context.groups,
                 inbox_group=context.inbox_group,
-                user_timezone=context.timezone,
+                user_timezone=user_timezone_override or context.timezone,
+                replace_pending=replace_pending,
+                ios_routing=ios_routing,
             )
         logger.info(
             "auto_extraction_completed",
@@ -1350,7 +1622,26 @@ class CaptureService:
                     ),
                     user_id=user_id,
                 )
-                extracted = await self._extract_for_staging_safely(
+                selection = (
+                    await self._refresh_unavailable_selection(
+                        user_id, ModelSelection.model_validate(updated.ai_selection)
+                    )
+                    if updated.ai_selection
+                    else None
+                )
+                extractor = self
+                if selection and selection.extraction == "muse":
+                    if "muse" not in options(self.settings)["extraction"]:
+                        raise InvalidConfigurationError(
+                            "The selected extraction model is unavailable."
+                        )
+                    extractor = CaptureService(
+                        settings=self.settings,
+                        transcription_service=self.transcription_service,
+                        extraction_service=MuseExtractionService(self.settings),
+                        staging_service=self.staging_service,
+                    )
+                extracted = await extractor._extract_for_staging_safely(
                     user_id=user_id,
                     capture_id=capture_id,
                     transcript_text=normalized_transcript,
@@ -1362,16 +1653,31 @@ class CaptureService:
                     ) from extracted
                 if isinstance(extracted, Exception):
                     raise extracted
-                extracted_tasks = (
-                    await self._store_staged_tasks(
+                if extracted is None:
+                    await self._mark_capture_failure(
                         user_id=user_id,
                         capture_id=capture_id,
-                        extractor_payload=extracted,
-                        context=context,
+                        status="extraction_failed",
+                        error_code="extraction_failed",
                     )
-                    if extracted is not None
-                    else []
+                    raise ExtractionFailedError()
+                if selection and selection.categorization == "jev" and context is not None:
+                    await categorize(
+                        self.settings,
+                        extracted,
+                        [self._group_context_payload(g) for g in context.groups],
+                        context.inbox_group.id,
+                    )
+                extracted_tasks = await self._store_staged_tasks(
+                    user_id=user_id,
+                    capture_id=capture_id,
+                    extractor_payload=extracted,
+                    context=context,
+                    replace_pending=True,
+                    ios_routing=selection is not None,
                 )
+                if updated.client_capture_id is not None:
+                    await self._finish_ios_capture(updated)
         except ActionLockBusyError as exc:
             raise RateLimitExceededError(
                 message="Another capture is already processing. Please wait a moment and retry."
@@ -1406,7 +1712,6 @@ class CaptureService:
                 raise CaptureNotFoundError()
             if capture.status not in {"ready_for_review", "extraction_failed"}:
                 raise CaptureStateConflictError()
-            delete_extracted_tasks_by_capture(connection, user_id=user_id, capture_id=capture_id)
             updated = update_capture(
                 connection,
                 user_id=user_id,

@@ -1,11 +1,15 @@
 import asyncio
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.core.concurrency import run_blocking
-from app.core.dependencies import get_reminder_worker_service, require_internal_job_secret
+from app.core.dependencies import (
+    SettingsDep,
+    get_reminder_worker_service,
+    require_internal_job_secret,
+)
 from app.services.reminders import DigestMode, ReminderRunSummary, ReminderWorkerService
 
 router = APIRouter()
@@ -32,7 +36,10 @@ async def run_due_reminders(
     _job_secret: InternalJobSecretDep,
     reminder_worker_service: ReminderWorkerServiceDep,
     mode: Annotated[DigestMode, Query(...)],
+    settings: SettingsDep,
 ) -> RunRemindersResponse:
+    if settings.combined_worker_enabled:
+        raise HTTPException(410, "Scheduled delivery is handled by the worker.")
     summary = await run_blocking(_run_due_work_on_own_loop, reminder_worker_service, mode)
     return RunRemindersResponse(**summary.to_dict())
 

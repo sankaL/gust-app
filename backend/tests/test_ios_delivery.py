@@ -1,0 +1,387 @@
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from app.core.dependencies import get_auth_service
+from app.core.security import ACCESS_TOKEN_COOKIE, CSRF_COOKIE
+from app.core.settings import Settings
+from app.db.engine import connection_scope
+from app.db.repositories import DigestTaskRecord, ensure_inbox_group, upsert_user
+from app.db.schema import reminders
+from app.services.apple_push import ApplePush, ApplePushError
+from app.services.auth import AuthenticatedIdentity
+from app.services.digest_email import Section, render, summarize
+from app.services.extraction_models import ExtractedTaskCandidate, ExtractorPayload
+from app.services.openrouter_models import categorize
+from app.services.reminders import eligible_digests
+
+
+def test_digest_windows_follow_eastern_time_and_skip_early_jobs():
+    assert eligible_digests(datetime(2026, 12, 13, 13, 29, tzinfo=UTC)) == []
+    assert eligible_digests(datetime(2026, 12, 13, 13, 35, tzinfo=UTC)) == ["daily"]
+    assert eligible_digests(datetime(2026, 12, 13, 14, tzinfo=UTC)) == ["daily", "weekly"]
+    assert eligible_digests(datetime(2026, 7, 12, 13, tzinfo=UTC)) == ["daily", "weekly"]
+
+
+def test_digest_layout_escapes_summary_and_has_no_web_dependencies():
+    record = DigestTaskRecord(
+        "1", "<send estimate>", date(2026, 12, 17), None, "Work", None, None, None
+    )
+    text, markup = render(
+        heading="Daily brief",
+        date_label="December 17",
+        sections=[Section("Due today", [record]), Section("Overdue", [])],
+        highlights=["Due today · <send estimate>"],
+    )
+    assert "<send estimate>" in text
+    assert "&lt;send estimate&gt;" in markup
+    assert "<send estimate>" not in markup
+    assert "Overdue" not in markup and "https://" not in markup
+
+
+@pytest.mark.asyncio
+async def test_apple_push_uses_sandbox_and_bounded_expiration():
+    key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    settings = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite://")
+    settings.gust_dev_mode = False
+    settings.apns_private_key = SecretStr(key.decode())
+    settings.apns_token_encryption_key = SecretStr(Fernet.generate_key().decode())
+    settings.apns_team_id, settings.apns_key_id = "TESTTEAMID", "TESTKEY_ID"
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.sandbox.push.apple.com"
+        assert request.headers["apns-topic"] == "ca.gustapp.ios"
+        assert request.headers["apns-collapse-id"] == "reminder-id"
+        assert request.headers["authorization"].startswith("bearer ")
+        assert b"opaque-task" in request.content
+        assert "sample-token" not in request.content.decode()
+        return httpx.Response(410, json={"reason": "Unregistered"})
+
+    push = ApplePush(settings, transport=httpx.MockTransport(transport))
+    installation = SimpleNamespace(
+        environment="development", token=push.encrypt_token("sample-token")
+    )
+    with pytest.raises(ApplePushError) as result:
+        await push.send(
+            installation=installation,
+            body="You have a task reminder.",
+            collapse_id="reminder-id",
+            expires_at=datetime.now(UTC) + timedelta(minutes=2),
+            task_id="opaque-task",
+        )
+    assert result.value.invalid_token and not result.value.retryable
+
+
+@pytest.mark.asyncio
+async def test_jev_categorize_assigns_valid_choice_and_falls_back_to_inbox_on_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    settings = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite://")
+    settings.openrouter_api_key = "test-openrouter-key"
+    req = httpx.Request("POST", "https://openrouter.ai/api/v1/decisions")
+    responses = [
+        httpx.Response(
+            200,
+            request=req,
+            json={
+                "answers": {
+                    "group": {
+                        "choice": "grp-work",
+                        "probabilities": {"grp-work": 0.91, "grp-inbox": 0.09},
+                    }
+                }
+            },
+        ),
+        httpx.Response(
+            200,
+            request=req,
+            json={
+                "answers": {
+                    "group": {
+                        "choice": "grp-invented",
+                        "probabilities": {"grp-work": 0.4, "grp-inbox": 0.6},
+                    }
+                }
+            },
+        ),
+    ]
+
+    async def fake_post(self, url, **kwargs):
+        assert url == "https://openrouter.ai/api/v1/decisions"
+        return responses.pop(0)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    payload = ExtractorPayload(
+        tasks=[
+            ExtractedTaskCandidate(title="Send quarterly report", top_confidence=0.9),
+            ExtractedTaskCandidate(title="Mystery note", top_confidence=0.9),
+        ]
+    )
+    groups = [
+        {"id": "grp-inbox", "name": "Inbox", "description": None},
+        {"id": "grp-work", "name": "Work", "description": "Client projects"},
+    ]
+    await categorize(settings, payload, groups, "grp-inbox")
+    assert payload.tasks[0].group_id == "grp-work"
+    assert payload.tasks[0].top_confidence == pytest.approx(0.91)
+    assert payload.tasks[1].group_id == "grp-inbox"
+    assert payload.tasks[1].top_confidence == 0.0
+
+
+@pytest.mark.asyncio
+async def test_digest_summarize_validates_indices_and_falls_back_to_empty(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    settings = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite://")
+    settings.openrouter_api_key = "test-openrouter-key"
+    record = DigestTaskRecord(
+        "1", "Send estimate", date(2026, 12, 17), None, "Work", None, None, None
+    )
+    sections = [Section("Due today", [record])]
+
+    async def ok_complete(*args, **kwargs):
+        return '{"items": [0]}'
+
+    monkeypatch.setattr("app.services.digest_email.complete", ok_complete)
+    assert await summarize(settings, "muse", sections) == ["Due today · Send estimate"]
+
+    async def bad_complete(*args, **kwargs):
+        return '{"items": [99]}'
+
+    monkeypatch.setattr("app.services.digest_email.complete", bad_complete)
+    assert await summarize(settings, "muse", sections) == []
+    assert await summarize(settings, "formatted", sections) == []
+
+
+def test_ai_settings_and_pushover_disconnect_preserve_apple_reminders(
+    app: FastAPI, client: TestClient
+):
+    key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    user_id = "22222222-2222-2222-2222-222222222222"
+
+    class _FakeAuth:
+        def ensure_configured(self) -> None:
+            return None
+
+        def validate_access_token(self, access_token: str, *, allow_expired: bool = False):
+            del allow_expired
+            assert access_token == "ios-access-token"
+            return AuthenticatedIdentity(
+                user_id=user_id, email="user@example.com", display_name="Gust User"
+            )
+
+        async def logout(self, refresh_token: str | None) -> None:
+            del refresh_token
+
+    app.dependency_overrides[get_auth_service] = lambda: _FakeAuth()
+    settings: Settings = app.state.settings
+    settings.openrouter_api_key = "test-openrouter-key"
+    settings.elevenlabs_api_key = None
+    settings.gust_dev_mode = False
+    settings.apns_private_key = SecretStr(key.decode())
+    settings.apns_token_encryption_key = SecretStr(Fernet.generate_key().decode())
+    settings.apns_team_id, settings.apns_key_id = "TESTTEAMID", "TESTKEY_ID"
+
+    with connection_scope(settings.database_url) as connection:
+        upsert_user(
+            connection,
+            user_id=user_id,
+            email="user@example.com",
+            display_name="Gust User",
+            timezone="America/Toronto",
+        )
+        inbox = ensure_inbox_group(connection, user_id=user_id)
+
+    client.cookies.set(ACCESS_TOKEN_COOKIE, "ios-access-token")
+    client.cookies.set(CSRF_COOKIE, "ios-csrf-token")
+    headers = {"X-CSRF-Token": "ios-csrf-token", "Origin": "capacitor://localhost"}
+
+    initial = client.get("/settings/ai")
+    assert initial.status_code == 200
+    assert initial.json()["dictation"] == "voxtral"
+    assert "jev" in initial.json()["options"]["categorization"]
+
+    saved = client.put(
+        "/settings/ai",
+        json={
+            "dictation": "voxtral",
+            "extraction": "claude",
+            "categorization": "jev",
+            "email_summary": "muse",
+        },
+        headers=headers,
+    )
+    assert saved.status_code == 200
+    assert saved.json()["categorization"] == "jev"
+
+    rejected = client.put(
+        "/settings/ai",
+        json={
+            "dictation": "elevenlabs",
+            "extraction": "claude",
+            "categorization": "jev",
+            "email_summary": "muse",
+        },
+        headers=headers,
+    )
+    assert rejected.status_code == 422
+
+    reg = client.put(
+        "/settings/apple-push",
+        json={"token": "a" * 64, "environment": "development", "task_alerts": True},
+        headers=headers,
+    )
+    assert reg.status_code == 200
+    assert reg.json()["connected"] is True
+    assert reg.json()["task_alerts"] is True
+
+    future = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+    task = client.post(
+        "/tasks",
+        json={"title": "Apple alert task", "group_id": inbox.id, "reminder_at": future},
+        headers=headers,
+    )
+    assert task.status_code == 201
+
+    with connection_scope(settings.database_url) as connection:
+        pending_before = connection.scalar(
+            sa.select(sa.func.count()).select_from(reminders).where(reminders.c.status == "pending")
+        )
+        assert pending_before == 1
+
+    disconnect = client.delete("/settings/notifications/pushover", headers=headers)
+    assert disconnect.status_code == 200
+
+    with connection_scope(settings.database_url) as connection:
+        pending_after = connection.scalar(
+            sa.select(sa.func.count()).select_from(reminders).where(reminders.c.status == "pending")
+        )
+        assert pending_after == 1
+
+    logout = client.post("/auth/session/logout", headers=headers)
+    assert logout.status_code == 200
+    client.cookies.set(ACCESS_TOKEN_COOKIE, "ios-access-token")
+    apple_after_logout = client.get("/settings/apple-push")
+    assert apple_after_logout.status_code == 200
+    assert apple_after_logout.json()["connected"] is False
+
+
+def test_apple_push_fails_closed_on_whitespace_and_bad_keys():
+    settings = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite://")
+    settings.gust_dev_mode = False
+    settings.apns_team_id = "   "
+    settings.apns_key_id = "KEY"
+    settings.apns_private_key = SecretStr("not-a-pem")
+    settings.apns_token_encryption_key = SecretStr("not-a-fernet")
+    assert not ApplePush(settings).available
+
+
+def test_elevenlabs_detail_quota_error_is_classified_as_quota_exceeded():
+    from app.services.transcription import ElevenLabsTranscriptionService, TranscriptionServiceError
+
+    settings = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite://")
+    service = ElevenLabsTranscriptionService(settings)
+    response = httpx.Response(
+        401,
+        request=httpx.Request("POST", "https://api.elevenlabs.io/v1/speech-to-text"),
+        json={"detail": {"status": "quota_exceeded", "message": "Monthly character quota reached"}},
+    )
+    err = service._provider_error(response)
+    assert isinstance(err, TranscriptionServiceError)
+    assert err.failure_reason == "quota_exceeded"
+    assert err.provider_error_code == "quota_exceeded"
+
+
+def test_strip_json_fences_and_eastern_completed_date():
+    from app.services.openrouter_models import _strip_json_fences
+
+    assert _strip_json_fences('```json\n{"items": [0]}\n```') == '{"items": [0]}'
+    late_utc = DigestTaskRecord(
+        "1",
+        "Late evening task",
+        None,
+        datetime(2026, 12, 18, 2, 0, tzinfo=UTC),
+        "Work",
+        None,
+        None,
+        None,
+    )
+    text, _markup = render(
+        heading="This week so far",
+        date_label="2026-12-14 – 2026-12-20 · Eastern",
+        sections=[Section("Completed", [late_utc])],
+        highlights=[],
+    )
+    assert "2026-12-17" in text
+
+
+@pytest.mark.asyncio
+async def test_jev_categorize_handles_malformed_probabilities_without_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    settings = Settings(_env_file=None, APP_ENV="test", DATABASE_URL="sqlite://")
+    settings.openrouter_api_key = "test-openrouter-key"
+    req = httpx.Request("POST", "https://openrouter.ai/api/v1/decisions")
+    responses = [
+        httpx.Response(
+            200,
+            request=req,
+            json={"answers": {"group": {"choice": "grp-work", "probabilities": None}}},
+        ),
+        httpx.Response(
+            200,
+            request=req,
+            json={
+                "answers": {
+                    "group": {
+                        "choice": "grp-work",
+                        "probabilities": {"grp-work": True, "grp-inbox": False},
+                    }
+                }
+            },
+        ),
+    ]
+
+    async def fake_post(self, url, **kwargs):
+        return responses.pop(0)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    payload = ExtractorPayload(
+        tasks=[
+            ExtractedTaskCandidate(title="Task A", top_confidence=0.9),
+            ExtractedTaskCandidate(title="Task B", top_confidence=0.9),
+        ]
+    )
+    groups = [
+        {"id": "grp-inbox", "name": "Inbox", "description": None},
+        {"id": "grp-work", "name": "Work", "description": None},
+    ]
+    await categorize(settings, payload, groups, "grp-inbox")
+    assert payload.tasks[0].group_id == "grp-inbox"
+    assert payload.tasks[0].top_confidence == 0.0
+    assert payload.tasks[1].group_id == "grp-inbox"
+    assert payload.tasks[1].top_confidence == 0.0
+
+
+def test_run_reminders_scheduled_failure_helper():
+    from app.ops.run_reminders import _has_scheduled_failure
+
+    assert _has_scheduled_failure({"task": {"sent": 1}, "daily": {"failed": True}}) is True
+    assert _has_scheduled_failure({"task": {"sent": 1}}) is False

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -35,10 +36,13 @@ from app.db.repositories import (
     get_session_context,
     get_user,
     is_email_allowed,
+    list_open_tasks_with_reminders,
     update_user_timezone,
     upsert_user,
 )
+from app.services.apple_push import remove_installation
 from app.services.auth import AuthenticatedSession, AuthService, LocalDevAuthService
+from app.services.task_service import TaskService
 
 router = APIRouter()
 
@@ -179,7 +183,13 @@ async def logout(
     settings: SettingsDep,
     auth_service: AuthServiceDep,
 ) -> dict[str, bool]:
-    del session_context
+    if request.headers.get("origin") == "capacitor://localhost":
+        await run_blocking(
+            _remove_apple_installation,
+            settings,
+            session_context.user.id,
+            session_context.user.timezone,
+        )
     refresh_token = request.cookies.get(REFRESH_TOKEN_COOKIE)
     clear_session_cookies(response, settings)
     clear_csrf_cookie(response, settings)
@@ -202,7 +212,7 @@ async def update_timezone(
     _validate_timezone(payload.timezone)
     updated_context = await run_blocking(
         _update_user_timezone,
-        settings.database_url,
+        settings,
         session_context.user.id,
         payload.timezone,
     )
@@ -211,11 +221,38 @@ async def update_timezone(
     return _build_session_status_response(updated_context, csrf_token)
 
 
-def _update_user_timezone(database_url: str, user_id: str, timezone: str) -> SessionContext:
-    with user_connection_scope(database_url, user_id=user_id) as connection:
+def _remove_apple_installation(settings: Settings, user_id: str, user_timezone: str) -> None:
+    with user_connection_scope(settings.database_url, user_id=user_id) as connection:
+        remove_installation(connection, user_id)
+        now = datetime.now(UTC)
+        for task in list_open_tasks_with_reminders(connection, user_id=user_id):
+            TaskService._sync_task_reminder(
+                connection,
+                settings=settings,
+                user_id=user_id,
+                user_timezone=user_timezone,
+                task=task,
+                now=now,
+                preserve_sent=True,
+            )
+
+
+def _update_user_timezone(settings: Settings, user_id: str, timezone: str) -> SessionContext:
+    with user_connection_scope(settings.database_url, user_id=user_id) as connection:
         user = update_user_timezone(connection, user_id=user_id, timezone=timezone)
         if user is None:
             raise AuthRequiredError("Authenticated user could not be updated locally.")
+        for task in list_open_tasks_with_reminders(connection, user_id=user_id):
+            if task.reminder_date is not None:
+                TaskService._sync_task_reminder(
+                    connection,
+                    settings=settings,
+                    user_id=user_id,
+                    user_timezone=timezone,
+                    task=task,
+                    now=datetime.now(UTC),
+                    preserve_sent=True,
+                )
         inbox = ensure_inbox_group(connection, user_id=user_id)
     return SessionContext(user=user, inbox_group_id=inbox.id)
 

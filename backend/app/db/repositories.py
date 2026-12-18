@@ -76,6 +76,10 @@ class CaptureRecord:
     tasks_skipped_count: int
     error_code: str | None
     expires_at: datetime
+    client_capture_id: str | None = None
+    payload_fingerprint: str | None = None
+    ai_selection: dict[str, str] | None = None
+    processing_finished: bool = False
 
 
 @dataclass
@@ -155,6 +159,7 @@ class DigestDispatchRecord:
     provider_message_id: str | None
     last_error_code: str | None
     attempted_at: datetime | None
+    retry_payload: dict[str, str] | None = None
 
 
 @dataclass
@@ -264,6 +269,10 @@ def _row_to_capture(row: sa.Row) -> CaptureRecord:
         tasks_skipped_count=int(row.tasks_skipped_count),
         error_code=row.error_code,
         expires_at=row.expires_at,
+        client_capture_id=row.client_capture_id,
+        payload_fingerprint=row.payload_fingerprint,
+        ai_selection=row.ai_selection,
+        processing_finished=row.processing_finished,
     )
 
 
@@ -354,6 +363,7 @@ def _row_to_digest_dispatch(row: sa.Row) -> DigestDispatchRecord:
         provider_message_id=row.provider_message_id,
         last_error_code=row.last_error_code,
         attempted_at=row.attempted_at,
+        retry_payload=row.retry_payload,
     )
 
 
@@ -870,6 +880,9 @@ def create_capture(
     transcription_provider: str | None = None,
     transcription_latency_ms: int | None = None,
     error_code: str | None = None,
+    client_capture_id: str | None = None,
+    payload_fingerprint: str | None = None,
+    ai_selection: dict[str, str] | None = None,
 ) -> CaptureRecord:
     capture_id = str(uuid.uuid4())
     connection.execute(
@@ -884,11 +897,25 @@ def create_capture(
             transcription_provider=transcription_provider,
             transcription_latency_ms=transcription_latency_ms,
             error_code=error_code,
+            client_capture_id=client_capture_id,
+            payload_fingerprint=payload_fingerprint,
+            ai_selection=ai_selection,
             expires_at=expires_at,
         )
     )
     row = connection.execute(sa.select(captures).where(captures.c.id == capture_id)).one()
     return _row_to_capture(row)
+
+
+def get_client_capture(
+    connection: Connection, *, user_id: str, client_capture_id: str
+) -> CaptureRecord | None:
+    row = connection.execute(
+        sa.select(captures).where(
+            captures.c.user_id == user_id, captures.c.client_capture_id == client_capture_id
+        )
+    ).first()
+    return _row_to_capture(row) if row else None
 
 
 def get_capture(
@@ -920,26 +947,22 @@ def update_capture(
     tasks_created_count: int | None = None,
     tasks_skipped_count: int | None = None,
     error_code: str | None = None,
+    processing_finished: bool | None = None,
 ) -> CaptureRecord | None:
-    values: dict[str, object] = {"updated_at": CURRENT_TIMESTAMP, "error_code": error_code}
-    if status is not None:
-        values["status"] = status
-    if source_text is not None:
-        values["source_text"] = source_text
-    if transcript_text is not None:
-        values["transcript_text"] = transcript_text
-    if transcript_edited_text is not None:
-        values["transcript_edited_text"] = transcript_edited_text
-    if transcription_provider is not None:
-        values["transcription_provider"] = transcription_provider
-    if transcription_latency_ms is not None:
-        values["transcription_latency_ms"] = transcription_latency_ms
-    if extraction_attempt_count is not None:
-        values["extraction_attempt_count"] = extraction_attempt_count
-    if tasks_created_count is not None:
-        values["tasks_created_count"] = tasks_created_count
-    if tasks_skipped_count is not None:
-        values["tasks_skipped_count"] = tasks_skipped_count
+    updates = {
+        "status": status,
+        "source_text": source_text,
+        "transcript_text": transcript_text,
+        "transcript_edited_text": transcript_edited_text,
+        "transcription_provider": transcription_provider,
+        "transcription_latency_ms": transcription_latency_ms,
+        "extraction_attempt_count": extraction_attempt_count,
+        "tasks_created_count": tasks_created_count,
+        "tasks_skipped_count": tasks_skipped_count,
+        "processing_finished": processing_finished,
+    }
+    values = {key: value for key, value in updates.items() if value is not None}
+    values.update(updated_at=CURRENT_TIMESTAMP, error_code=error_code)
 
     connection.execute(
         captures.update()
@@ -1057,9 +1080,7 @@ def _task_list_conditions(
     if not include_deleted:
         conditions.append(tasks.c.deleted_at.is_(None))
     if search_query:
-        escaped_query = (
-            search_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        )
+        escaped_query = search_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped_query}%"
         conditions.append(
             sa.or_(
@@ -1497,7 +1518,7 @@ def get_digest_dispatch(
     *,
     user_id: str,
     digest_type: Literal["daily", "weekly"],
-    channel: Literal["email", "pushover"] = "email",
+    channel: Literal["email", "pushover", "apple"] = "email",
     period_start_date: date,
     period_end_date: date,
 ) -> DigestDispatchRecord | None:
@@ -1520,7 +1541,7 @@ def upsert_digest_dispatch(
     *,
     user_id: str,
     digest_type: Literal["daily", "weekly"],
-    channel: Literal["email", "pushover"] = "email",
+    channel: Literal["email", "pushover", "apple"] = "email",
     period_start_date: date,
     period_end_date: date,
     status: Literal["sent", "failed", "skipped_empty"],
@@ -1528,6 +1549,7 @@ def upsert_digest_dispatch(
     attempted_at: datetime,
     provider_message_id: str | None = None,
     last_error_code: str | None = None,
+    retry_payload: dict[str, str] | None = None,
 ) -> DigestDispatchRecord:
     digest_dispatch_id = str(uuid.uuid4())
     values = {
@@ -1540,6 +1562,7 @@ def upsert_digest_dispatch(
         "status": status,
         "idempotency_key": idempotency_key,
         "provider_message_id": provider_message_id,
+        "retry_payload": retry_payload,
         "last_error_code": last_error_code,
         "attempted_at": attempted_at,
     }
@@ -1558,6 +1581,7 @@ def upsert_digest_dispatch(
             digest_dispatches.c.period_end_date,
         ],
         set_={
+            "retry_payload": retry_payload,
             "status": status,
             "idempotency_key": idempotency_key,
             "provider_message_id": provider_message_id,
@@ -1821,23 +1845,50 @@ def fail_claimed_reminder(
     return get_reminder_by_id(connection, reminder_id=reminder_id)
 
 
-def delete_expired_captures(
-    connection: Connection,
-    *,
-    now: datetime,
-    limit: int,
-) -> int:
-    rows = connection.execute(
+def delete_expired_captures(connection: Connection, *, now: datetime, limit: int) -> int:
+    pending_review = sa.exists().where(
+        extracted_tasks.c.capture_id == captures.c.id,
+        extracted_tasks.c.user_id == captures.c.user_id,
+        extracted_tasks.c.status == "pending",
+    )
+    expired = captures.c.expires_at <= now
+    expired_text = (
         sa.select(captures.c.id)
-        .where(captures.c.expires_at <= now)
-        .order_by(captures.c.expires_at.asc(), captures.c.id.asc())
+        .where(
+            expired,
+            sa.or_(pending_review, captures.c.client_capture_id.is_not(None)),
+            sa.or_(
+                captures.c.transcript_text.is_not(None),
+                captures.c.source_text.is_not(None),
+                captures.c.transcript_edited_text.is_not(None),
+            ),
+        )
+        .order_by(captures.c.expires_at, captures.c.id)
         .limit(limit)
-    ).fetchall()
-    capture_ids = [str(row.id) for row in rows]
-    if not capture_ids:
-        return 0
-
-    result = connection.execute(captures.delete().where(captures.c.id.in_(capture_ids)))
+    )
+    connection.execute(
+        captures.update()
+        .where(captures.c.id.in_(expired_text))
+        .values(
+            transcript_text=None,
+            transcript_edited_text=None,
+            source_text=None,
+        )
+    )
+    deletable = (
+        sa.select(captures.c.id)
+        .where(
+            expired,
+            ~pending_review,
+            sa.or_(
+                captures.c.client_capture_id.is_(None),
+                captures.c.expires_at <= now - timedelta(days=30),
+            ),
+        )
+        .order_by(captures.c.expires_at, captures.c.id)
+        .limit(limit)
+    )
+    result = connection.execute(captures.delete().where(captures.c.id.in_(deletable)))
     return int(result.rowcount or 0)
 
 
@@ -1939,13 +1990,15 @@ def get_extracted_task(
     *,
     user_id: str,
     extracted_task_id: str,
+    for_update: bool = False,
 ) -> ExtractedTaskRecord | None:
-    row = connection.execute(
-        sa.select(extracted_tasks).where(
-            extracted_tasks.c.id == extracted_task_id,
-            extracted_tasks.c.user_id == user_id,
-        )
-    ).first()
+    statement = sa.select(extracted_tasks).where(
+        extracted_tasks.c.id == extracted_task_id,
+        extracted_tasks.c.user_id == user_id,
+    )
+    if for_update:
+        statement = statement.with_for_update()
+    row = connection.execute(statement).first()
     if row is None:
         return None
     return _row_to_extracted_task(row)
@@ -1979,12 +2032,15 @@ def update_extracted_task_status(
     extracted_task_id: str,
     status: str,
 ) -> ExtractedTaskRecord | None:
+    conditions = [
+        extracted_tasks.c.id == extracted_task_id,
+        extracted_tasks.c.user_id == user_id,
+    ]
+    if status in {"approved", "discarded"}:
+        conditions.append(extracted_tasks.c.status == "pending")
     connection.execute(
         extracted_tasks.update()
-        .where(
-            extracted_tasks.c.id == extracted_task_id,
-            extracted_tasks.c.user_id == user_id,
-        )
+        .where(*conditions)
         .values(status=status, updated_at=CURRENT_TIMESTAMP)
     )
     return get_extracted_task(connection, user_id=user_id, extracted_task_id=extracted_task_id)
@@ -2064,6 +2120,7 @@ def delete_extracted_tasks_by_capture(
     user_id: str,
     capture_id: str,
     status: str | None = None,
+    only_ids: list[str] | None = None,
 ) -> int:
     """Delete extracted tasks for a capture.
 
@@ -2087,6 +2144,8 @@ def delete_extracted_tasks_by_capture(
         # Default: only delete pending tasks (safety measure for re-extraction)
         conditions.append(extracted_tasks.c.status == "pending")
 
+    if only_ids is not None:
+        conditions.append(extracted_tasks.c.id.in_(only_ids))
     result = connection.execute(extracted_tasks.delete().where(*conditions))
     return int(result.rowcount or 0)
 

@@ -345,9 +345,7 @@ def test_phase17_migration_hardens_alembic_version_access() -> None:
         / "versions"
         / "0017_harden_alembic_metadata.py"
     )
-    spec = importlib.util.spec_from_file_location(
-        "harden_alembic_metadata", migration_path
-    )
+    spec = importlib.util.spec_from_file_location("harden_alembic_metadata", migration_path)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -534,3 +532,57 @@ def test_phase20_migration_adds_mcp_tables_with_forced_rls_and_lookup_policy() -
     grants = next(sql for sql in executed_sql if "gust_app_runtime" in sql)
     assert "GRANT SELECT, INSERT, UPDATE ON TABLE public.mcp_access_tokens" in grants
     assert "GRANT SELECT, INSERT, DELETE ON TABLE public.mcp_audit_events" in grants
+
+
+def test_phase21_migration_adds_ios_tables_with_forced_rls_and_actor_policies() -> None:
+    migration_path = (
+        Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "0021_ios_capture_delivery.py"
+    )
+    spec = importlib.util.spec_from_file_location("ios_capture_delivery", migration_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class _Dialect:
+        name = "postgresql"
+
+    class _Bind:
+        dialect = _Dialect()
+
+    executed_sql: list[str] = []
+    created_tables: list[str] = []
+    module.op.get_bind = lambda: _Bind()
+    module.op.execute = lambda statement: executed_sql.append(statement)
+    module.op.add_column = lambda *args, **kwargs: None
+    module.op.create_index = lambda *args, **kwargs: None
+    module.op.create_table = lambda name, *args, **kwargs: created_tables.append(name)
+
+    module.upgrade()
+
+    assert module.revision == "0021_ios_capture_delivery"
+    assert len(module.revision) <= 32
+    assert module.down_revision == "0020_mcp_agent_access"
+    assert "SET LOCAL lock_timeout = '5s'" in executed_sql
+    assert created_tables == ["ai_preferences", "apple_installations"]
+    for table_name in created_tables:
+        assert f"ALTER TABLE public.{table_name} FORCE ROW LEVEL SECURITY" in executed_sql
+        assert any(
+            f"CREATE POLICY {table_name}_actor_rls ON public.{table_name}" in sql
+            for sql in executed_sql
+        )
+    apple_policy = next(sql for sql in executed_sql if "apple_installations_actor_rls" in sql)
+    assert "app.internal_job" in apple_policy
+    assert any(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.ai_preferences TO gust_app_runtime"
+        in sql
+        for sql in executed_sql
+    )
+    assert any(
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.apple_installations "
+        "TO gust_app_runtime" in sql
+        for sql in executed_sql
+    )

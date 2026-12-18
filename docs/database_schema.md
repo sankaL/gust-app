@@ -307,12 +307,16 @@ Bounded-retention record of capture attempts and transcript review state.
 | `source_text` | `text` | Yes | Original manual text capture when input type is text. Plain text, max 20,000 chars. |
 | `transcript_text` | `text` | Yes | Current transcript shown for review. Plain text, max 20,000 chars. |
 | `transcript_edited_text` | `text` | Yes | User-edited transcript snapshot if submitted. Plain text, max 20,000 chars. |
-| `transcription_provider` | `text` | Yes | Transcription provider name, for example `openrouter` (historical rows may contain `assemblyai` or `mistral`). |
+| `transcription_provider` | `text` | Yes | Transcription provider name, for example `openrouter` or `elevenlabs` (historical rows may contain `assemblyai` or `mistral`). |
 | `transcription_latency_ms` | `integer` | Yes | Optional provider latency metric. |
 | `extraction_attempt_count` | `smallint` | No | Defaults to `0`. |
 | `tasks_created_count` | `integer` | No | Defaults to `0`. |
 | `tasks_skipped_count` | `integer` | No | Defaults to `0`. |
 | `error_code` | `text` | Yes | Sanitized failure category. |
+| `client_capture_id` | `uuid` | Yes | Optional client-generated capture receipt ID for idempotent iPhone capture replay. Unique per `(user_id, client_capture_id)`. |
+| `payload_fingerprint` | `varchar(64)` | Yes | SHA-256 fingerprint of the recording metadata and payload; prevents mutating a capture under the same `client_capture_id`. |
+| `ai_selection` | `jsonb` | Yes | Frozen snapshot of the user's `ai_preferences` selection captured at reservation time so retries keep consistent providers. |
+| `processing_finished` | `boolean` | No | Defaults to `false`. Marks when iPhone extraction/staging completed so replay returns the existing review state instead of repeating paid work. |
 | `expires_at` | `timestamptz` | No | Retention cutoff. Initial target is 7 days after creation. |
 | `created_at` | `timestamptz` | No | Default `now()`. |
 | `updated_at` | `timestamptz` | No | Default `now()`. |
@@ -364,14 +368,15 @@ Per-user digest dispatch tracker for idempotency, retry safety, and auditability
 | `id` | `uuid` | No | Primary key. |
 | `user_id` | `uuid` | No | Foreign key to `users.id`. |
 | `digest_type` | `digest_type` | No | `daily` or `weekly`. |
-| `channel` | `text` | No | `email` or `pushover`. |
+| `channel` | `text` | No | `email`, `pushover`, or `apple`. |
 | `period_start_date` | `date` | No | Inclusive period start date in Eastern date semantics. |
 | `period_end_date` | `date` | No | Inclusive period end date in Eastern date semantics. |
 | `status` | `digest_dispatch_status` | No | `sent`, `failed`, or `skipped_empty`. |
-| `idempotency_key` | `text` | No | Deterministic key built from user + digest type + period. |
-| `provider_message_id` | `text` | Yes | Resend message ID when sent. |
+| `idempotency_key` | `text` | No | Deterministic key built from user + digest type + period + channel. |
+| `provider_message_id` | `text` | Yes | Resend, Pushover, or APNs message ID when sent. |
 | `last_error_code` | `text` | Yes | Last sanitized failure code when status is `failed`. |
 | `attempted_at` | `timestamptz` | Yes | Most recent attempt timestamp. |
+| `retry_payload` | `jsonb` | Yes | Short-lived snapshot of the rendered email payload reused on mail retries without re-calling AI; cleared after 3 hours by retention cleanup. |
 | `created_at` | `timestamptz` | No | Default `now()`. |
 | `updated_at` | `timestamptz` | No | Default `now()`. |
 
@@ -405,6 +410,39 @@ Constraints and invariants:
 - Row-level security uses the backend actor contract: `app.current_user_id` for user requests and `app.internal_job` for internal work.
 - Hosted `anon` and `authenticated` roles have no privileges; `gust_app_runtime` receives only application read/write access.
 - The full Pushover user key is encrypted at rest and never leaves the backend API.
+
+### `ai_preferences`
+
+One user-scoped row stores allowlisted AI and voice model selections per job (`dictation`, `extraction`, `categorization`, `email_summary`).
+
+| Column | Type | Null | Notes |
+|---|---|---|---|
+| `user_id` | `uuid` | No | Primary key and foreign key to `users.id`, with cascade delete. |
+| `selection` | `jsonb` | No | Validated provider/model key mapping per job. |
+
+Constraints and invariants:
+
+- Row-level security uses `ai_preferences_actor_rls` scoped strictly to `app.current_user_id`.
+- Hosted `anon` and `authenticated` roles have no privileges; `gust_app_runtime` receives application read/write access.
+
+### `apple_installations`
+
+One active iPhone APNs binding per user, storing the encrypted device token, signed APNs environment, and independent iOS alert preferences.
+
+| Column | Type | Null | Notes |
+|---|---|---|---|
+| `user_id` | `uuid` | No | Primary key and foreign key to `users.id`, with cascade delete. |
+| `token` | `text` | No | Fernet-encrypted APNs hex device token; never returned by application APIs. |
+| `environment` | `varchar(12)` | No | `development` (APNs sandbox) or `production`. |
+| `task_alerts` | `boolean` | No | Defaults to `false`. Enables per-task APNs reminders. |
+| `daily_alerts` | `boolean` | No | Defaults to `false`. Enables daily APNs count alert. |
+| `weekly_alerts` | `boolean` | No | Defaults to `false`. Enables weekly APNs count alert. |
+| `show_task_title` | `boolean` | No | Defaults to `false`. Private lock-screen text by default; optionally includes task title. |
+
+Constraints and invariants:
+
+- Row-level security uses `apple_installations_actor_rls` permitting `app.current_user_id` for user requests and `app.internal_job` for reminder/digest delivery and invalid-token revocation.
+- Hosted `anon` and `authenticated` roles have no privileges; `gust_app_runtime` receives application read/write access.
 
 ### `mcp_access_tokens`
 
@@ -498,7 +536,7 @@ Constraints and invariants:
 
 ## Cross-Table Rules
 
-- `tasks.user_id`, `groups.user_id`, `subtasks.user_id`, `captures.user_id`, `reminders.user_id`, `digest_dispatches.user_id`, `mcp_access_tokens.user_id`, and `mcp_audit_events.user_id` must all match the owning `users.id`.
+- `tasks.user_id`, `groups.user_id`, `subtasks.user_id`, `captures.user_id`, `reminders.user_id`, `digest_dispatches.user_id`, `notification_preferences.user_id`, `ai_preferences.user_id`, `apple_installations.user_id`, `mcp_access_tokens.user_id`, and `mcp_audit_events.user_id` must all match the owning `users.id`.
 - `mcp_audit_events.token_id` must reference a token owned by the same user.
 - `tasks.group_id` must reference a group owned by the same user.
 - `subtasks.task_id` must reference a task owned by the same user.
@@ -521,6 +559,7 @@ The initial migration set should include indexes for:
 - `tasks (user_id, status, completed_at desc, id desc)` partial on `deleted_at is null and completed_at is not null` for completed-task analytics ranges
 - `subtasks (task_id)`
 - `captures (user_id, created_at desc)`
+- `captures (user_id, client_capture_id)` unique (`uq_captures_owner_client_id`) for idempotent iPhone capture replay
 - `captures (expires_at)` for retention cleanup
 - `reminders (status, scheduled_for)`
 - `reminders (task_id)` unique
@@ -539,8 +578,8 @@ The initial migration set should include indexes for:
 
 ## Retention and Cleanup
 
-- Capture rows are retained only until `expires_at`, with an initial default target of 7 days after creation.
-- Retention cleanup hard-deletes expired capture rows in bounded batches.
+- Capture rows are retained until `expires_at` (default 7 days). When `expires_at` passes, cleanup first nulls `transcript_text`, `transcript_edited_text`, and `source_text` without deleting captures that still have `pending` extracted tasks (preventing cascade loss of unapproved Review proposals). Resolved captures without a `client_capture_id` are hard-deleted after `expires_at`; resolved iPhone captures retain their minimal replay receipt until `expires_at + 30 days` before hard deletion.
+- `digest_dispatches.retry_payload` snapshots are cleared by retention cleanup once `attempted_at` is older than 3 hours.
 - Extracted task rows: **pending** tasks persist until user action (approve/discard); **approved/discarded** tasks are retained for 7 days and then cleaned up by the retention job.
 - Reminder rows may be retained for legacy audit history.
 - Digest dispatch rows are retained for idempotency and operational audit.

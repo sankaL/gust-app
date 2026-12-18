@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import anyio
 import pytest
@@ -27,7 +28,7 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.rate_limits import RequestRateLimiter
 from app.core.security import ACCESS_TOKEN_COOKIE
 from app.db.engine import connection_scope
-from app.db.repositories import ensure_inbox_group, upsert_user
+from app.db.repositories import delete_expired_captures, ensure_inbox_group, upsert_user
 from app.db.schema import captures, extracted_tasks, groups, reminders, tasks
 from app.services.auth import AuthenticatedIdentity
 from app.services.extraction import ExtractionProviderAccountError, ExtractorMalformedResponseError
@@ -1213,11 +1214,11 @@ def test_submit_capture_returns_zero_actionable_when_all_items_are_skipped(
             responses=[
                 {
                     "tasks": [
-                            {
-                                "title": "Call Sam",
-                                "reminder_at": "2026-03-23T09:00:00Z",
-                                "recurrence": {"frequency": "quarterly"},
-                                "group_name": "Inbox",
+                        {
+                            "title": "Call Sam",
+                            "reminder_at": "2026-03-23T09:00:00Z",
+                            "recurrence": {"frequency": "quarterly"},
+                            "group_name": "Inbox",
                             "top_confidence": 0.4,
                         }
                     ]
@@ -1811,3 +1812,58 @@ def test_re_extract_returns_admin_contact_error_when_extraction_quota_exhausted(
 
     assert capture_row.status == "extraction_failed"
     assert capture_row.error_code == "extraction_quota_exceeded"
+
+
+def test_ios_capture_replays_one_review_after_response_loss(
+    app: FastAPI, client: TestClient
+) -> None:
+    headers = _authenticated_headers(app, client)
+    headers["Origin"] = "capacitor://localhost"
+    transcription = FakeTranscriptionService(
+        result=TranscriptionResult(
+            transcript_text="Send the estimate",
+            provider="test",
+            latency_ms=1,
+        )
+    )
+    extraction = FakeExtractionService(
+        responses=[
+            {
+                "tasks": [
+                    {"title": "Send the estimate", "group_name": "Inbox", "top_confidence": 0.94},
+                ]
+            }
+        ]
+    )
+    _override_transcription_service(app, transcription)
+    _override_extraction_service(app, extraction)
+    recorded = datetime.now(UTC) - timedelta(days=1)
+    fields = {
+        "client_capture_id": str(uuid.uuid4()),
+        "recorded_at": recorded.isoformat(),
+        "recorded_timezone": "America/Toronto",
+    }
+    files = {"audio": ("capture.m4a", b"synthetic voice for mocked provider", "audio/mp4")}
+    first = client.post("/captures/voice", data=fields, files=files, headers=headers)
+    assert first.status_code == 201, first.json()
+    replay = client.post("/captures/voice", data=fields, files=files, headers=headers)
+    assert replay.json() == first.json()
+    assert transcription.call_count == extraction.call_count == 1
+    assert (
+        extraction.requests[0].current_local_date
+        == recorded.astimezone(ZoneInfo("America/Toronto")).date()
+    )
+
+    capture_id = first.json()["capture_id"]
+    proposal = first.json()["extracted_tasks"][0]["id"]
+    with connection_scope(app.state.settings.database_url) as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(tasks)) == 0
+        delete_expired_captures(connection, now=datetime.now(UTC) + timedelta(days=8), limit=100)
+        row = connection.execute(sa.select(captures).where(captures.c.id == capture_id)).one()
+        assert row.transcript_text is None
+    assert client.get("/captures/pending-tasks").json()[0]["id"] == proposal
+    approve = f"/captures/{capture_id}/extracted-tasks/{proposal}/approve"
+    assert client.post(approve, headers=headers).is_success
+    assert client.post(approve, headers=headers).status_code == 409
+    with connection_scope(app.state.settings.database_url) as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(tasks)) == 1

@@ -2,10 +2,25 @@ import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 import { defineConfig } from 'vitest/config'
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [
     react(),
-    VitePWA({
+    ...(mode === 'ios' ? [{
+      name: 'gust-ios-assets',
+      enforce: 'pre' as const,
+      transform(source: string, id: string) {
+        if (!id.endsWith('/src/styles.css')) return
+        return source.replace(/^@import url\([^\n]+\);\n/m, '')
+          .replaceAll("'Inter', sans-serif", 'system-ui, sans-serif')
+          .replaceAll('Inter, sans-serif', 'system-ui, sans-serif')
+      },
+      resolveId(id: string) {
+        if (id === 'virtual:pwa-register/react') return '\0gust-ios-no-pwa'
+      },
+      load(id: string) {
+        if (id === '\0gust-ios-no-pwa') return 'export const useRegisterSW = () => ({ updateServiceWorker: async () => {} })'
+      },
+    }] : [VitePWA({
       injectRegister: false,
       registerType: 'prompt',
       includeAssets: [
@@ -55,7 +70,7 @@ export default defineConfig({
         ],
         runtimeCaching: []
       }
-    })
+    })])
   ],
   server: {
     host: '0.0.0.0',
@@ -70,4 +85,4 @@ export default defineConfig({
     globals: true,
     setupFiles: './src/test/setup.ts'
   }
-})
+}))
