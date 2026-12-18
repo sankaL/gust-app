@@ -259,11 +259,11 @@ Required behavior:
 The backend is a REST API with narrowly scoped resources:
 
 - auth/session
-- captures
+- captures (including idempotent iPhone capture receipts and transcript re-extraction)
 - tasks
 - groups
-- internal digest jobs
-- settings (notifications, agent access)
+- internal digest jobs (returns `410` once `COMBINED_WORKER_ENABLED=true`)
+- settings (notifications, AI & Voice model preferences at `/settings/ai`, Apple Push at `/settings/apple-push`, agent access)
 - MCP agent endpoint (`POST /mcp`, optional, behind `MCP_SERVER_ENABLED`)
 
 MCP tools (all scoped to the token's user, all through `TaskService` / `GroupService`):
@@ -282,10 +282,11 @@ Keep backend code separated by responsibility:
 
 - auth/session handling
 - capture orchestration
-- transcription client
-- extraction client
+- transcription client (OpenRouter Voxtral + direct ElevenLabs Scribe v2)
+- extraction & categorization clients (OpenRouter Claude Haiku, gated Muse Ember 1.1, TypeSafe Jev 1.14 Decisions API)
+- model preferences (`ai_preferences`)
 - task write logic
-- digest delivery
+- reminder & digest delivery (APNs via HTTP/2 JWT, redesigned Resend email briefs with grounded Muse highlights, combined Eastern-time scheduled worker behind `COMBINED_WORKER_ENABLED`)
 - recurrence generation
 - agent access (tokens, bearer resolution, audit) and agent operations (the MCP tool logic)
 

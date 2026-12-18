@@ -32,7 +32,7 @@ def client_ip_for_request(request: Request, settings: Settings) -> str:
 
 
 def allowed_request_origins(settings: Settings) -> set[str]:
-    origins = set(LOCAL_ORIGINS)
+    origins = {*LOCAL_ORIGINS, "capacitor://localhost"}
     for candidate in (
         settings.frontend_app_url,
         settings.backend_public_url,

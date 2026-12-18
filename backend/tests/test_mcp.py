@@ -274,7 +274,12 @@ def test_unknown_paths_keep_the_gust_error_envelope_when_mcp_is_mounted(
 def test_settings_requires_https_mcp_url_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("MCP_PUBLIC_URL", "BACKEND_PUBLIC_URL", "GUST_DEV_MODE"):
         monkeypatch.delenv(name, raising=False)
-    base = {"APP_ENV": "production", "DATABASE_URL": "sqlite://", "MCP_SERVER_ENABLED": True}
+    base = {
+        "APP_ENV": "production",
+        "DATABASE_URL": "sqlite://",
+        "MCP_SERVER_ENABLED": True,
+        "_env_file": None,
+    }
     with pytest.raises(ValidationError, match="MCP_PUBLIC_URL is required"):
         Settings(**base)
     with pytest.raises(ValidationError, match="https"):
@@ -283,7 +288,10 @@ def test_settings_requires_https_mcp_url_in_production(monkeypatch: pytest.Monke
         Settings(**base, MCP_PUBLIC_URL="https://api.gustapp.ca/other")
     settings = Settings(**base, MCP_PUBLIC_URL="https://api.gustapp.ca/mcp")
     assert settings.resolved_mcp_public_url == "https://api.gustapp.ca/mcp"
-    assert Settings(APP_ENV="production", DATABASE_URL="sqlite://").mcp_server_enabled is False
+    assert (
+        Settings(APP_ENV="production", DATABASE_URL="sqlite://", _env_file=None).mcp_server_enabled
+        is False
+    )
 
 
 # ----- Settings routes -------------------------------------------------------------------

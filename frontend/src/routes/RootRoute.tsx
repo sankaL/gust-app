@@ -2,13 +2,15 @@ import { Component, lazy, Suspense, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Navigate, useSearchParams } from 'react-router-dom'
 
+import { iosBuild } from '../lib/ios'
+import { OfflineCapture } from './capture/OfflineCapture'
 import { ApiError, getSessionStatus } from '../lib/api'
 import { defaultSignedInPath } from '../lib/device'
 
 type AuthErrorCode = 'email_not_allowed'
 
 // LandingRoute is lazy-loaded to keep GSAP out of the main entry chunk.
-const LandingRoute = lazy(() =>
+const LandingRoute = import.meta.env.MODE === 'ios' ? null : lazy(() =>
   import('./LandingRoute').then((m) => ({ default: m.LandingRoute }))
 )
 
@@ -97,7 +99,11 @@ function RootSessionResolution({
   }
 
   if (isError && !authErrorCode) {
-    return <RootSessionError onRetry={onRetry} />
+    return iosBuild ? <OfflineCapture onReconnect={onRetry} /> : <RootSessionError onRetry={onRetry} />
+  }
+
+  if (!LandingRoute) {
+    return <Navigate to={authErrorCode ? `/login?auth_error=${authErrorCode}` : '/login'} replace />
   }
 
   return (

@@ -1,3 +1,6 @@
+import { iosBuild } from '../lib/ios'
+import { AIAndVoiceSettings } from '../components/settings/AIAndVoiceSettings'
+import { AppleNotificationSettings } from '../components/settings/AppleNotificationSettings'
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell, Check, KeyRound, Mail, Palette, Send, Unplug } from 'lucide-react'
@@ -37,7 +40,7 @@ export function SettingsRoute() {
     queryFn: getNotificationSettings,
   })
   const { data: settings, refetch: refetchSettings } = settingsQuery
-  const sessionQuery = useQuery({ queryKey: ['session'], queryFn: getSessionStatus })
+  const sessionQuery = useQuery({ queryKey: ['session-status'], queryFn: getSessionStatus, retry: false })
   const csrfToken = sessionQuery.data?.csrf_token
 
   useEffect(() => {
@@ -97,7 +100,7 @@ export function SettingsRoute() {
 
   if (!settings) {
     if (settingsQuery.isError) {
-      return <section className="py-8"><InlineNotice tone="warning" role="alert" action={<Button variant="primary" size="sm" onClick={() => void refetchSettings()} disabled={settingsQuery.isFetching}>{settingsQuery.isFetching ? 'Retrying…' : 'Try again'}</Button>}>Could not refresh notification settings. Your Pushover connection may be saved, but Gust cannot confirm its current state.</InlineNotice></section>
+      return <section className="py-8"><InlineNotice tone="warning" role="alert" action={<Button variant="primary" size="sm" onClick={() => void refetchSettings()} disabled={settingsQuery.isFetching}>{settingsQuery.isFetching ? 'Retrying…' : 'Try again'}</Button>}>{iosBuild ? 'Could not refresh notification settings. Gust cannot confirm your current schedule settings yet.' : 'Could not refresh notification settings. Your Pushover connection may be saved, but Gust cannot confirm its current state.'}</InlineNotice></section>
     }
     return <section className="space-y-4 py-8" aria-busy="true"><p className="sr-only">Loading settings…</p><div className="skeleton-shimmer h-10 w-40 rounded-pill" /><div className="skeleton-shimmer h-36 rounded-[1.4rem]" /><div className="skeleton-shimmer h-48 rounded-[1.4rem]" /></section>
   }
@@ -115,7 +118,10 @@ export function SettingsRoute() {
         <Toggle label="Daily brief email" checked={settings.email_daily_enabled} onChange={(email_daily_enabled) => update({ email_daily_enabled })} />
         <Toggle label="Weekly summary email" checked={settings.email_weekly_enabled} onChange={(email_weekly_enabled) => update({ email_weekly_enabled })} />
       </SettingsCard>
-      <SettingsCard icon={Bell} title="Pushover">
+      {iosBuild ? <>
+        <AppleNotificationSettings csrf={csrfToken} time={settings.date_only_reminder_time} onTime={(date_only_reminder_time) => update({ date_only_reminder_time })} />
+        <AIAndVoiceSettings csrf={csrfToken} />
+      </> : <SettingsCard icon={Bell} title="Pushover">
         {!settings.pushover_available ? <p className="font-body text-sm text-on-surface-variant">Pushover is not available in this environment.</p> : !settings.pushover_connected ? <>
           <p className="font-body text-sm leading-6 text-on-surface-variant">Pushover has its own trial and license terms. Connect your personal account to choose where Gust sends notifications.</p>
           <Button variant="primary" onClick={() => void connect()}><Bell className="h-4 w-4" />Connect Pushover</Button>
@@ -138,7 +144,7 @@ export function SettingsRoute() {
             <Button variant="ghost" className="!text-tertiary" onClick={() => { if (window.confirm('Disconnect Pushover and cancel pending pushes?')) disconnect.mutate() }}><Unplug className="h-4 w-4" />Disconnect</Button>
           </div>
         </>}
-      </SettingsCard>
+      </SettingsCard>}
       <AgentAccessSection />
       <p className="flex items-center justify-center gap-2 text-center font-body text-xs text-on-surface-variant"><Check className="h-3.5 w-3.5 text-primary" />Changes save automatically.</p>
     </section>

@@ -1,7 +1,7 @@
 # PRD: Gust
 
-**Version:** 2.2  
-**Last Updated:** 2026-11-07  
+**Version:** 2.3
+**Last Updated:** 2026-12-17
 **Domain:** gustapp.ca
 
 ## Product Summary
@@ -141,6 +141,14 @@ Users can independently disable either email digest in Settings. No other remind
 - Deleting a task is a soft delete the agent can undo. Deleting a subtask or a group is permanent; those tools are marked destructive so the agent asks the user each time.
 - Settings lists active tokens (name, access, last used, expiry) and recent agent activity (what was changed, blocked or failed).
 - Task details an agent reads pass through that agent's provider (for Muse, Meta's cloud). Settings says so before a token is created.
+
+### 5c. Private iPhone App, Recoverable Brain Dumps, AI & Voice Settings, and Apple Push
+
+- **Capacitor iOS shell:** Bundles the mobile React interface (Sage light / Midnight dark themes) with native Swift recording, protected local storage, Keychain-backed cookie/CSRF transport, background file uploads, and APNs registration. Web landing, desktop routes, and service workers are excluded from the `ios` build.
+- **Recoverable brain dumps:** On iPhone, audio checkpoints to protected app storage every ~4 seconds and finalizes to a verified M4A before upload. Offline and interrupted captures remain locally playable, exportable, and retryable until the user completes review or explicitly discards them. Each iPhone capture uses a unique `(user_id, client_capture_id)` receipt and SHA-256 payload fingerprint so retries replay existing proposals instead of repeating paid AI work, and relative dates ("tomorrow") resolve against the recording date in the captured timezone. Capture text retention nulls expired transcripts after 7 days while preserving pending Review proposals until approved or discarded.
+- **Settings → AI & Voice:** Users independently choose allowlisted server-configured providers for dictation (OpenRouter Voxtral Mini Transcribe 3 or direct ElevenLabs Scribe v2), task extraction (Claude Haiku 5.5 or gated Muse Ember 1.1), group assignment (extractor or OpenRouter TypeSafe Jev 1.14 via the Decisions API), and email brief summaries (Muse Ember 1.1, Claude, or formatted list without AI). Settings also displays local unresolved draft count and storage usage on iPhone.
+- **Apple Push notifications (APNs):** Replaces Pushover on iPhone with server-side APNs alerts for per-task reminders (covering both app edits and Muse MCP writes while Gust is closed) plus optional daily and weekly count alerts. Lock-screen bodies default to private text with an optional task-title switch; tapping an alert opens the task directly by opaque task ID. Disconnecting Pushover preserves active Apple Push reminders, and signing out on iPhone unbinds the device installation.
+- **Redesigned email briefs:** Daily (8:30 AM Eastern) and weekly (Sunday 9:00 AM Eastern) emails use a single-column Sage/Midnight dark-mode-aware layout with no remote image or web-link dependencies, optional grounded highlights selected by Muse Ember 1.1 (falling back cleanly to the formatted list), and short-lived retry snapshots so mail retries never regenerate AI summaries.
 
 ### 6. Installable PWA
 

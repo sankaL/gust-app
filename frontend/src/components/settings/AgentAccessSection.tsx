@@ -68,7 +68,7 @@ function errorMessage(error: unknown, fallback: string) {
 }
 
 function useCsrfToken() {
-  const sessionQuery = useQuery({ queryKey: ['session'], queryFn: getSessionStatus })
+  const sessionQuery = useQuery({ queryKey: ['session-status'], queryFn: getSessionStatus, retry: false })
   return sessionQuery.data?.csrf_token ?? ''
 }
 

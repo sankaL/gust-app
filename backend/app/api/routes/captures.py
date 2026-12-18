@@ -2,16 +2,19 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Annotated, Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.dependencies import (
+    SettingsDep,
     get_capture_service,
     get_current_session_context,
     get_staging_service,
     require_csrf,
 )
+from app.core.errors import InvalidCaptureError
 from app.core.input_safety import (
     MAX_TASK_DESCRIPTION_CHARS,
     MAX_TITLE_CHARS,
@@ -34,6 +37,10 @@ AuthenticatedSessionContextDep = Annotated[SessionContext, Depends(get_current_s
 
 class TextCaptureRequest(BaseModel):
     text: str
+    client_capture_id: UUID | None = None
+    recorded_at: datetime | None = None
+    recorded_timezone: str | None = Field(default=None, max_length=80)
+    retry_failed: bool = False
 
     @field_validator("text")
     @classmethod
@@ -164,8 +171,25 @@ async def create_voice_capture(
     request: Request,
     session_context: RequiredSessionContextDep,
     capture_service: CaptureServiceDep,
+    settings: SettingsDep,
+    client_capture_id: Annotated[UUID | None, Form()] = None,
+    recorded_at: Annotated[datetime | None, Form()] = None,
+    recorded_timezone: Annotated[str | None, Form(max_length=80)] = None,
+    retry_failed: Annotated[bool, Form()] = False,
 ) -> CaptureReviewResponse:
-    content = await audio.read()
+    content = await audio.read(settings.max_audio_upload_bytes + 1)
+    if client_capture_id is not None:
+        if recorded_at is None or recorded_timezone is None or audio.content_type != "audio/mp4":
+            raise InvalidCaptureError("Recording metadata or format is invalid.")
+        result = await capture_service.create_ios_capture(
+            user_id=session_context.user.id,
+            client_id=str(client_capture_id),
+            recorded_at=recorded_at,
+            timezone=recorded_timezone,
+            retry_failed=retry_failed,
+            audio=content,
+        )
+        return _build_review_response(result)
     result = await capture_service.create_voice_capture(
         user_id=session_context.user.id,
         audio_bytes=content,
@@ -182,6 +206,18 @@ async def create_text_capture(
     session_context: RequiredSessionContextDep,
     capture_service: CaptureServiceDep,
 ) -> CaptureReviewResponse:
+    if payload.client_capture_id is not None:
+        if payload.recorded_at is None or payload.recorded_timezone is None:
+            raise InvalidCaptureError("Recording date and timezone are required.")
+        result = await capture_service.create_ios_capture(
+            user_id=session_context.user.id,
+            client_id=str(payload.client_capture_id),
+            recorded_at=payload.recorded_at,
+            timezone=payload.recorded_timezone,
+            retry_failed=payload.retry_failed,
+            text=payload.text,
+        )
+        return _build_review_response(result)
     result = await capture_service.create_text_capture(
         user_id=session_context.user.id,
         text=payload.text,

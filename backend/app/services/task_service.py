@@ -42,6 +42,7 @@ from app.db.repositories import (
     update_task,
     upsert_reminder,
 )
+from app.services.apple_push import ApplePush, get_installation
 from app.services.task_rules import (
     RecurrenceInput,
     compute_reminder_at_from_offset,
@@ -317,11 +318,7 @@ class TaskService:
                 and payload.reminder_at_provided
             )
 
-            if (
-                is_moving_to_future
-                and is_overdue_or_today
-                and not explicitly_cleared_reminders
-            ):
+            if is_moving_to_future and is_overdue_or_today and not explicitly_cleared_reminders:
                 has_explicit_date_reminder = (
                     payload.reminder_date_provided and reminder_date is not None
                 )
@@ -785,7 +782,6 @@ class TaskService:
             preserve_sent=preserve_sent,
         )
 
-
     @staticmethod
     def _sync_task_reminder(
         connection: sa.Connection,
@@ -798,13 +794,18 @@ class TaskService:
         preserve_sent: bool = False,
     ) -> None:
         preferences = get_notification_preferences(connection, user_id=user_id)
-        if (
-            not settings.pushover_notifications_enabled
-            or not preferences.pushover_enabled
-            or not preferences.pushover_task_reminders_enabled
-            or not preferences.pushover_user_key_encrypted
-            or (task.reminder_at is None and task.reminder_date is None)
-        ):
+        apple = get_installation(connection, user_id) if ApplePush(settings).available else None
+        should_notify = (
+            apple.task_alerts
+            if apple is not None
+            else (
+                settings.pushover_notifications_enabled
+                and preferences.pushover_enabled
+                and preferences.pushover_task_reminders_enabled
+                and bool(preferences.pushover_user_key_encrypted)
+            )
+        )
+        if not should_notify or (task.reminder_at is None and task.reminder_date is None):
             cancel_reminder(connection, user_id=user_id, task_id=task.id)
             return
         if task.reminder_at is not None:

@@ -66,9 +66,10 @@ function StopGlyph() {
   )
 }
 
-export function VoiceOrb({ state, stream, disabled, onClick, label }: {
+export function VoiceOrb({ state, stream, disabled, onClick, label, nativeLevel }: {
   state: OrbState
   stream: MediaStream | null
+  nativeLevel?: number
   disabled?: boolean
   onClick?: () => void
   label: string
@@ -83,7 +84,7 @@ export function VoiceOrb({ state, stream, disabled, onClick, label }: {
     : 'from-primary via-primary to-primary-dim text-on-primary'
 
   return (
-    <div ref={levelRef} className="relative mx-auto flex h-[15rem] w-[15rem] items-center justify-center" style={{ ['--level' as string]: 0 }}>
+    <div ref={levelRef} className="relative mx-auto flex h-[15rem] w-[15rem] items-center justify-center" style={{ ['--level' as string]: nativeLevel ?? 0 }}>
       {/* soft aura */}
       <span
         aria-hidden="true"

@@ -1,4 +1,5 @@
 import { getAppConfig } from './config'
+import { gustNative, iosBuild, nativeLocalPort } from './ios'
 
 export type SessionStatus = {
   signed_in: boolean
@@ -139,6 +140,14 @@ async function apiRequest<T>(
   init: RequestInit = {},
   csrfToken?: string | null
 ): Promise<T> {
+  if (iosBuild) {
+    if (init.body !== undefined && typeof init.body !== 'string') {
+      throw new ApiError('Use the iPhone recorder for audio uploads.', 'native_request_invalid', 422)
+    }
+    return parseNativeResponse<T>(await gustNative.request({
+      path, method: init.method ?? 'GET', body: init.body, localPort: nativeLocalPort(),
+    }))
+  }
   const config = getAppConfig()
   const headers = new Headers(init.headers)
 
@@ -175,6 +184,27 @@ async function apiRequest<T>(
   }
 
   return payload as T
+}
+
+function parseNativeResponse<T>(response: { status: number; body: string; requestId?: string }): T {
+  let payload: T | ApiErrorPayload | null = null
+  if (response.body) {
+    try {
+      payload = JSON.parse(response.body) as T | ApiErrorPayload
+    } catch {
+      throw new ApiError('Gust received an unreadable response.', 'native_response_invalid', response.status, response.requestId)
+    }
+  }
+  if (response.status < 200 || response.status >= 300) {
+    const error = payload as ApiErrorPayload | null
+    throw new ApiError(error?.error?.message ?? 'Request failed.', error?.error?.code ?? 'request_failed',
+      response.status, error?.request_id ?? response.requestId)
+  }
+  return payload as T
+}
+
+export async function uploadNativeCapture(id: string, retryFailed = false): Promise<CaptureReviewResponse> {
+  return parseNativeResponse<CaptureReviewResponse>(await gustNative.upload({ id, retryFailed }))
 }
 
 function buildApiUrl(apiBaseUrl: string, path: string): string {
@@ -500,6 +530,12 @@ export function deleteSubtask(
   )
 }
 
+export function reExtractNativeCapture(captureId: string, transcript: string, csrf: string): Promise<ExtractedTask[]> {
+  return apiRequest(`/captures/${captureId}/re-extract`, {
+    method: 'POST', body: JSON.stringify({ transcript_text: transcript }),
+  }, csrf)
+}
+
 export function listExtractedTasks(captureId: string): Promise<ExtractedTask[]> {
   return apiRequest<ExtractedTask[]>(`/captures/${captureId}/extracted-tasks`)
 }
@@ -698,4 +734,41 @@ export function revokeAgentToken(tokenId: string, csrfToken: string): Promise<vo
 
 export function getAgentActivity(): Promise<{ items: AgentActivityItem[] }> {
   return apiRequest<{ items: AgentActivityItem[] }>('/settings/agent-access/activity')
+}
+
+export type AISelection = {
+  dictation: string
+  extraction: string
+  categorization: string
+  email_summary: string
+}
+export type AISettings = AISelection & { options: Record<keyof AISelection, string[]> }
+
+export function getAISettings(): Promise<AISettings> {
+  return apiRequest('/settings/ai')
+}
+
+export function saveAISettings(selection: AISelection, csrf: string): Promise<AISettings> {
+  return apiRequest('/settings/ai', { method: 'PUT', body: JSON.stringify(selection) }, csrf)
+}
+
+export type AppleSettings = {
+  available: boolean
+  connected: boolean
+  task_alerts: boolean
+  daily_alerts: boolean
+  weekly_alerts: boolean
+  show_task_title: boolean
+}
+
+export function getAppleSettings(): Promise<AppleSettings> {
+  return apiRequest('/settings/apple-push')
+}
+
+export function saveAppleSettings(selection: Partial<AppleSettings> & { token?: string; environment?: string }, csrf: string): Promise<AppleSettings> {
+  return apiRequest('/settings/apple-push', { method: 'PUT', body: JSON.stringify(selection) }, csrf)
+}
+
+export function sendAppleTest(csrf: string): Promise<void> {
+  return apiRequest('/settings/apple-push/test', { method: 'POST' }, csrf)
 }

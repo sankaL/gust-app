@@ -227,3 +227,6 @@ __marimo__/
 # skills
 .opencode
 .opencode/*
+
+# Bundled Capacitor web build
+frontend/dist-ios/

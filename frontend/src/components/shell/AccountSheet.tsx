@@ -1,3 +1,4 @@
+import { iosBuild } from '../../lib/ios'
 import { useId } from 'react'
 import { CheckCircle2, ChevronRight, Download, Laptop, LogOut, Monitor, Moon, Settings, Sun, type LucideIcon } from 'lucide-react'
 
@@ -93,7 +94,7 @@ export function AccountSheet({ open, onClose, email, displayName, initials, isLo
         <section className="-mx-2 space-y-0.5" role="menu" aria-label="Account actions">
           <ListRow role="menuitem" icon={CheckCircle2} label="Completed Tasks" description="Review and restore finished tasks" onClick={onCompletedTasks} />
           <ListRow role="menuitem" icon={Settings} label="Settings" description="Notifications and reminders" onClick={onSettings} />
-          <ListRow role="menuitem" icon={Laptop} label="Desktop Mode" description="Open the full workspace layout" onClick={onDesktopMode} />
+          {iosBuild ? null : <ListRow role="menuitem" icon={Laptop} label="Desktop Mode" description="Open the full workspace layout" onClick={onDesktopMode} />}
           {canInstall ? <ListRow role="menuitem" icon={Download} label={installLabel} description="Add Gust to your home screen" onClick={onInstall} /> : null}
           <div className="mx-3 my-2 h-px bg-outline/60" />
           <ListRow role="menuitem" icon={LogOut} label={isLoggingOut ? 'Logging out...' : 'Logout'} tone="danger" disabled={isLoggingOut} onClick={onLogout} />

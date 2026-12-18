@@ -1,0 +1,8 @@
+{
+  "appId": "ca.gustapp.ios",
+  "appName": "Gust",
+  "webDir": "dist-ios",
+  "loggingBehavior": "none",
+  "ios": { "contentInset": "never" },
+  "server": { "hostname": "localhost" }
+}

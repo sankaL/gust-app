@@ -7,6 +7,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.routes import (
     agent_access,
+    ai_settings,
+    apple_push,
     auth,
     captures,
     groups,
@@ -92,6 +94,8 @@ def create_app() -> FastAPI:
     app.add_exception_handler(Exception, unexpected_exception_handler)
 
     app.include_router(health.router)
+    app.include_router(apple_push.router, prefix="/settings/apple-push", tags=["apple-push"])
+    app.include_router(ai_settings.router, prefix="/settings/ai", tags=["ai-settings"])
     app.include_router(auth.router, prefix="/auth/session", tags=["auth-session"])
     app.include_router(captures.router, prefix="/captures", tags=["captures"])
     app.include_router(tasks.router, prefix="/tasks", tags=["tasks"])

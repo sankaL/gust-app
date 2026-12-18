@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import html
 import logging
 from dataclasses import asdict, dataclass
@@ -10,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app.core.action_locks import ActionLockBusyError, user_action_lock
+from app.core.concurrency import run_blocking
 from app.core.errors import ConfigurationError
 from app.core.settings import Settings
 from app.db.engine import internal_job_connection_scope
@@ -23,6 +27,7 @@ from app.db.repositories import (
     get_digest_dispatch,
     get_group,
     get_notification_preferences,
+    get_reminder_by_id,
     get_task,
     get_user,
     list_completed_tasks_between,
@@ -38,7 +43,11 @@ from app.db.repositories import (
     update_notification_preferences,
     upsert_digest_dispatch,
 )
+from app.db.schema import digest_dispatches
 from app.services.agent_access import AgentAccessService
+from app.services.apple_push import ApplePush, ApplePushError, get_installation, remove_installation
+from app.services.digest_email import Section, render, summarize
+from app.services.model_preferences import load_selection
 from app.services.pushover import PushoverDeliveryError, PushoverService
 from app.services.pushover_formatting import (
     build_daily_digest_message,
@@ -229,6 +238,453 @@ class ReminderWorkerService:
 
         return summary
 
+    async def run_scheduled(self, now: datetime | None = None) -> dict[str, object]:
+        """One bounded cron tick. Keep the old task-only behavior before cutover."""
+        now = now or datetime.now(UTC)
+        task_summary = ReminderRunSummary(mode="task")
+        if not self.settings.combined_worker_enabled:
+            return {
+                "task": (
+                    await self._run_task_reminders(summary=task_summary, now_utc=now)
+                ).to_dict()
+            }
+        outcomes: dict[str, object] = {}
+
+        async def task_job():
+            return (await self._run_task_reminders(summary=task_summary, now_utc=now)).to_dict()
+
+        jobs = [("task", task_job, 120)]
+        for mode in eligible_digests(now):
+            jobs.append((mode, lambda selected=mode: self._run_scheduled_digest(selected, now), 60))
+        jobs.append(
+            ("retry_payload_expiry", lambda: run_blocking(self._expire_retry_payloads, now), 15)
+        )
+        elapsed_hour = now.astimezone(DIGEST_TIMEZONE).hour
+        if 4 <= elapsed_hour < 5:
+            jobs.append(("retention", lambda: run_blocking(self._run_retention_sync, now), 20))
+        for name, job, budget in jobs:
+            try:
+                outcomes[name] = await asyncio.wait_for(job(), timeout=budget)
+            except Exception as exc:
+                logger.error(
+                    "scheduled_job_failed", extra={"job": name, "error_type": type(exc).__name__}
+                )
+                outcomes[name] = {"failed": True}
+        return outcomes
+
+    def _expire_retry_payloads(self, now: datetime) -> dict[str, int]:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            result = connection.execute(
+                digest_dispatches.update()
+                .where(
+                    digest_dispatches.c.retry_payload.is_not(None),
+                    digest_dispatches.c.attempted_at < now - timedelta(hours=3),
+                )
+                .values(retry_payload=None)
+            )
+            return {"expired": int(result.rowcount or 0)}
+
+    def _run_retention_sync(self, now: datetime) -> dict[str, int]:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            deleted = delete_expired_captures(
+                connection, now=now, limit=self.settings.reminder_batch_size
+            )
+        return {
+            "captures_deleted": deleted,
+            "audit_events_deleted": self._purge_mcp_audit_events(now_utc=now),
+        }
+
+    def _list_users_sync(self) -> list[UserRecord]:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            return list_users(connection)
+
+    def _digest_channels_needed_sync(
+        self,
+        mode: Literal["daily", "weekly"],
+        user: UserRecord,
+        period: DigestPeriod,
+        apple_ok: bool,
+    ) -> tuple[bool, bool]:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            preferences = get_notification_preferences(connection, user_id=user.id)
+            installation = get_installation(connection, user.id) if apple_ok else None
+            email_on = (
+                preferences.email_daily_enabled
+                if mode == "daily"
+                else preferences.email_weekly_enabled
+            )
+            apple_on = bool(
+                installation
+                and (installation.daily_alerts if mode == "daily" else installation.weekly_alerts)
+            )
+            email_needed = False
+            if email_on:
+                prev_email = get_digest_dispatch(
+                    connection,
+                    user_id=user.id,
+                    digest_type=mode,
+                    period_start_date=period.start_date,
+                    period_end_date=period.end_date,
+                    channel="email",
+                )
+                email_needed = prev_email is None or (
+                    prev_email.status == "failed" and prev_email.retry_payload is not None
+                )
+            apple_needed = False
+            if apple_on:
+                prev_apple = get_digest_dispatch(
+                    connection,
+                    user_id=user.id,
+                    digest_type=mode,
+                    period_start_date=period.start_date,
+                    period_end_date=period.end_date,
+                    channel="apple",
+                )
+                apple_needed = prev_apple is None or (
+                    prev_apple.status == "failed" and prev_apple.last_error_code == "retryable"
+                )
+            return email_needed, apple_needed
+
+    async def _run_scheduled_digest(
+        self, mode: Literal["daily", "weekly"], now: datetime
+    ) -> dict[str, object]:
+        period = self._resolve_period(mode=mode, now_utc=now)
+        apple = ApplePush(self.settings)
+        users = await run_blocking(self._list_users_sync)
+        summary = {"users_processed": 0, "sent": 0, "failed": 0}
+        for user in users:
+            try:
+                email_needed, apple_needed = await run_blocking(
+                    self._digest_channels_needed_sync, mode, user, period, apple.available
+                )
+                if not email_needed and not apple_needed:
+                    continue
+                async with user_action_lock(
+                    database_url=self.settings.database_url,
+                    user_id=user.id,
+                    action=f"digest_{mode}",
+                ):
+                    results = await self._deliver_ios_digest(mode, period, user, now, apple)
+                    summary["sent"] += results.count("sent")
+                    summary["failed"] += results.count("failed")
+                    summary["users_processed"] += 1
+            except ActionLockBusyError:
+                continue
+            except Exception as exc:
+                logger.error(
+                    "digest_account_failed", extra={"error_type": type(exc).__name__, "mode": mode}
+                )
+                summary["failed"] += 1
+        return summary
+
+    def _ios_digest_sections(self, connection, user, mode, period, now) -> list[Section]:
+        if mode == "daily":
+            sections = [
+                Section(
+                    "Due today",
+                    list_open_tasks_due_on_date(
+                        connection,
+                        user_id=user.id,
+                        due_date=period.start_date,
+                    ),
+                ),
+                Section(
+                    "Overdue",
+                    list_open_tasks_overdue_before_date(
+                        connection,
+                        user_id=user.id,
+                        due_date=period.start_date,
+                    ),
+                ),
+            ]
+        else:
+            assert period.completed_start_utc is not None
+            sections = [
+                Section(
+                    "Completed",
+                    list_completed_tasks_between(
+                        connection,
+                        user_id=user.id,
+                        completed_start=period.completed_start_utc,
+                        completed_end=now,
+                    ),
+                ),
+                Section(
+                    "Still open this week",
+                    list_open_tasks_due_between_dates(
+                        connection,
+                        user_id=user.id,
+                        due_date_start=period.start_date,
+                        due_date_end=period.end_date,
+                    ),
+                ),
+            ]
+        sections.append(
+            Section(
+                "No date",
+                list_open_tasks_without_due_date(
+                    connection,
+                    user_id=user.id,
+                    limit=UNDATED_DIGEST_TASK_LIMIT,
+                ),
+            )
+        )
+        return sections
+
+    def _load_ios_digest_context_sync(self, mode, period, user, now, apple_available: bool):
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            preferences = get_notification_preferences(connection, user_id=user.id)
+            installation = get_installation(connection, user.id) if apple_available else None
+            email_on = (
+                preferences.email_daily_enabled
+                if mode == "daily"
+                else preferences.email_weekly_enabled
+            )
+            apple_on = bool(
+                installation
+                and (installation.daily_alerts if mode == "daily" else installation.weekly_alerts)
+            )
+            if not email_on and not apple_on:
+                return email_on, apple_on, installation, []
+            sections = self._ios_digest_sections(connection, user, mode, period, now)
+            return email_on, apple_on, installation, sections
+
+    async def _deliver_ios_digest(
+        self, mode, period, user, now, apple: ApplePush | None = None
+    ) -> list[str]:
+        apple = apple or ApplePush(self.settings)
+        email_on, apple_on, installation, sections = await run_blocking(
+            self._load_ios_digest_context_sync, mode, period, user, now, apple.available
+        )
+        if not email_on and not apple_on:
+            return []
+        results: list[str] = []
+        if email_on:
+            try:
+                results.append(await self._deliver_digest_email(mode, user, period, sections, now))
+            except Exception as exc:
+                logger.error(
+                    "digest_email_channel_failed",
+                    extra={"error_type": type(exc).__name__, "mode": mode},
+                )
+                results.append("failed")
+        if apple_on:
+            try:
+                results.append(
+                    await self._deliver_apple_digest(
+                        apple, installation, mode, user, period, sections, now
+                    )
+                )
+            except Exception as exc:
+                logger.error(
+                    "digest_apple_channel_failed",
+                    extra={"error_type": type(exc).__name__, "mode": mode},
+                )
+                results.append("failed")
+        return results
+
+    def _previous_dispatch(self, mode, user, period, channel):
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            return get_digest_dispatch(
+                connection,
+                user_id=user.id,
+                digest_type=mode,
+                period_start_date=period.start_date,
+                period_end_date=period.end_date,
+                channel=channel,
+            )
+
+    @staticmethod
+    def _dispatch_key(mode, user, period, channel) -> str:
+        return (
+            f"digest:{mode}:user:{user.id}:start:{period.start_date.isoformat()}"
+            f":end:{period.end_date.isoformat()}:channel:{channel}"
+        )
+
+    def _email_enabled_sync(self, mode: Literal["daily", "weekly"], user_id: str) -> bool:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            prefs = get_notification_preferences(connection, user_id=user_id)
+            return prefs.email_daily_enabled if mode == "daily" else prefs.email_weekly_enabled
+
+    async def _deliver_digest_email(self, mode, user, period, sections, now) -> str:
+        previous = await run_blocking(self._previous_dispatch, mode, user, period, "email")
+        if previous and (previous.status != "failed" or previous.retry_payload is None):
+            return "skipped"
+        key = self._dispatch_key(mode, user, period, "email")
+        if not any(section.tasks for section in sections) and not previous:
+            await run_blocking(
+                self._save_ios_dispatch,
+                mode,
+                user,
+                period,
+                "email",
+                key,
+                now,
+                status="skipped_empty",
+            )
+            return "skipped"
+        self.reminder_delivery_service.ensure_configured()
+        payload = previous.retry_payload if previous else None
+        if payload is None:
+            selection = await run_blocking(load_selection, self.settings, user.id)
+            highlights = await summarize(self.settings, selection.email_summary, sections)
+            heading = "Daily brief" if mode == "daily" else "This week so far"
+            label = (
+                period.start_date.isoformat()
+                if mode == "daily"
+                else (f"{period.start_date.isoformat()} – {period.end_date.isoformat()} · Eastern")
+            )
+            text, markup = render(
+                heading=heading, date_label=label, sections=sections, highlights=highlights
+            )
+            payload = {
+                "to_email": user.email,
+                "subject": f"Gust · {heading} · {label}",
+                "text_body": text,
+                "html_body": markup,
+            }
+            await run_blocking(
+                self._save_ios_dispatch,
+                mode,
+                user,
+                period,
+                "email",
+                key,
+                now,
+                retry_payload=payload,
+            )
+        enabled = await run_blocking(self._email_enabled_sync, mode, user.id)
+        if not enabled or user.email != payload["to_email"]:
+            await run_blocking(
+                self._save_ios_dispatch,
+                mode,
+                user,
+                period,
+                "email",
+                key,
+                now,
+                code="digest_preference_changed",
+            )
+            return "skipped"
+        try:
+            result = await self.reminder_delivery_service.send_digest(
+                **payload, idempotency_key=key
+            )
+        except ReminderDeliveryError as exc:
+            await run_blocking(
+                self._save_ios_dispatch,
+                mode,
+                user,
+                period,
+                "email",
+                key,
+                now,
+                code=exc.error_code,
+                retry_payload=payload if exc.retryable else None,
+            )
+            return "failed"
+        await run_blocking(
+            self._save_ios_dispatch,
+            mode,
+            user,
+            period,
+            "email",
+            key,
+            now,
+            status="sent",
+            provider_id=result.provider_message_id,
+        )
+        return "sent"
+
+    async def _deliver_apple_digest(
+        self, apple, installation, mode, user, period, sections, now
+    ) -> str:
+        previous = await run_blocking(self._previous_dispatch, mode, user, period, "apple")
+        if previous and (previous.status != "failed" or previous.last_error_code != "retryable"):
+            return "skipped"
+        key = self._dispatch_key(mode, user, period, "apple")
+        count = sum(len(section.tasks) for section in sections)
+        if count == 0:
+            await run_blocking(
+                self._save_ios_dispatch,
+                mode,
+                user,
+                period,
+                "apple",
+                key,
+                now,
+                status="skipped_empty",
+            )
+            return "skipped"
+        heading = "Daily brief" if mode == "daily" else "Weekly summary"
+        try:
+            provider_id = await apple.send(
+                installation=installation,
+                body=f"{heading} · {count} {'task' if count == 1 else 'tasks'}",
+                collapse_id=hashlib.sha256(key.encode()).hexdigest(),
+                expires_at=now + timedelta(minutes=30),
+            )
+        except ApplePushError as exc:
+            if exc.invalid_token:
+                await run_blocking(self._remove_installation_sync, user.id, installation.token)
+            await run_blocking(
+                self._save_ios_dispatch,
+                mode,
+                user,
+                period,
+                "apple",
+                key,
+                now,
+                code="retryable" if exc.retryable else exc.code,
+            )
+            return "failed"
+        await run_blocking(
+            self._save_ios_dispatch,
+            mode,
+            user,
+            period,
+            "apple",
+            key,
+            now,
+            status="sent",
+            provider_id=provider_id,
+        )
+        return "sent"
+
+    def _remove_installation_sync(self, user_id: str, token: str) -> None:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            remove_installation(connection, user_id, token=token)
+
+    def _save_ios_dispatch(
+        self,
+        mode,
+        user,
+        period,
+        channel,
+        key,
+        now,
+        *,
+        status="failed",
+        code=None,
+        provider_id=None,
+        retry_payload=None,
+    ):
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            upsert_digest_dispatch(
+                connection,
+                user_id=user.id,
+                digest_type=mode,
+                period_start_date=period.start_date,
+                period_end_date=period.end_date,
+                channel=channel,
+                idempotency_key=key,
+                attempted_at=now,
+                status=status,
+                last_error_code=code,
+                provider_message_id=provider_id,
+                retry_payload=retry_payload,
+            )
+
     def _purge_mcp_audit_events(self, *, now_utc: datetime) -> int:
         # Retention cleanup must never stop the digests that follow it.
         try:
@@ -242,131 +698,271 @@ class ReminderWorkerService:
             )
             return 0
 
-    async def _run_task_reminders(
+    async def _run_task_reminders(  # noqa: C901
         self,
         *,
         summary: ReminderRunSummary,
         now_utc: datetime,
     ) -> ReminderRunSummary:
-        if not self.pushover_service.is_enabled:
+        apple_push = ApplePush(self.settings)
+        if not self.pushover_service.is_enabled and not apple_push.available:
             return summary
-        self.pushover_service.ensure_configured()
+        claimed = await run_blocking(self._claim_due_reminders_sync, now_utc)
+        apns_client: httpx.AsyncClient | None = None
+        if apple_push.available and claimed:
+            apns_client = httpx.AsyncClient(
+                http2=True, timeout=8, transport=apple_push.transport, follow_redirects=False
+            )
+        try:
+            for reminder in claimed:
+                summary.attempted += 1
+                if apple_push.available and await self._deliver_apple_task(
+                    apple_push, reminder, now_utc, summary, client=apns_client
+                ):
+                    continue
+                with internal_job_connection_scope(self.settings.database_url) as connection:
+                    preferences = get_notification_preferences(connection, user_id=reminder.user_id)
+                    task = get_task(connection, user_id=reminder.user_id, task_id=reminder.task_id)
+                    user = get_user(connection, reminder.user_id)
+                    if (
+                        task is None
+                        or not self.pushover_service.is_enabled
+                        or not preferences.pushover_enabled
+                        or not preferences.pushover_task_reminders_enabled
+                        or not preferences.pushover_user_key_encrypted
+                        or user is None
+                    ):
+                        cancel_claimed_reminder(
+                            connection,
+                            reminder_id=reminder.id,
+                            claim_token=reminder.claim_token or "",
+                        )
+                        summary.skipped += 1
+                        continue
+                    if task.reminder_at is not None and now_utc > task.reminder_at:
+                        cancel_claimed_reminder(
+                            connection,
+                            reminder_id=reminder.id,
+                            claim_token=reminder.claim_token or "",
+                        )
+                        summary.skipped += 1
+                        continue
+                    if (
+                        task.reminder_date is not None
+                        and now_utc.astimezone(ZoneInfo(user.timezone)).date() > task.reminder_date
+                    ):
+                        cancel_claimed_reminder(
+                            connection,
+                            reminder_id=reminder.id,
+                            claim_token=reminder.claim_token or "",
+                        )
+                        summary.skipped += 1
+                        continue
+                    encrypted_key = preferences.pushover_user_key_encrypted
+                    group = get_group(
+                        connection,
+                        user_id=reminder.user_id,
+                        group_id=task.group_id,
+                    )
+                    if group is None:
+                        cancel_claimed_reminder(
+                            connection,
+                            reminder_id=reminder.id,
+                            claim_token=reminder.claim_token or "",
+                        )
+                        summary.skipped += 1
+                        continue
+                    task_subtasks = list_subtasks(
+                        connection,
+                        user_id=reminder.user_id,
+                        task_id=reminder.task_id,
+                    )
+                try:
+                    user_key = self.pushover_service.decrypt_user_key(encrypted_key)
+                    task_query = urlencode({"group": "all", "task": reminder.task_id})
+                    task_url = (
+                        f"{(self.settings.frontend_app_url or '').rstrip('/')}/tasks?{task_query}"
+                    )
+                    result = await self.pushover_service.send(
+                        user_key=user_key,
+                        title="Gust task reminder",
+                        message=build_task_reminder_message(
+                            task=task,
+                            group_name=group.name,
+                            subtasks=task_subtasks,
+                            timezone=user.timezone,
+                        ),
+                        url=task_url,
+                        ttl_seconds=6 * 60 * 60 if task.reminder_at is not None else 24 * 60 * 60,
+                        html_enabled=True,
+                    )
+                except ConfigurationError:
+                    with internal_job_connection_scope(self.settings.database_url) as connection:
+                        fail_claimed_reminder(
+                            connection,
+                            reminder_id=reminder.id,
+                            claim_token=reminder.claim_token or "",
+                            error_code="pushover_not_configured",
+                        )
+                    summary.failed += 1
+                    continue
+                except PushoverDeliveryError as exc:
+                    with internal_job_connection_scope(self.settings.database_url) as connection:
+                        if exc.retryable and reminder.send_attempt_count < 2:
+                            delay_minutes = 5 if reminder.send_attempt_count == 0 else 15
+                            requeue_claimed_reminder(
+                                connection,
+                                reminder_id=reminder.id,
+                                claim_token=reminder.claim_token or "",
+                                error_code=exc.error_code,
+                                next_attempt_at=now_utc + timedelta(minutes=delay_minutes),
+                            )
+                            summary.retried += 1
+                        else:
+                            fail_claimed_reminder(
+                                connection,
+                                reminder_id=reminder.id,
+                                claim_token=reminder.claim_token or "",
+                                error_code=exc.error_code,
+                            )
+                            if exc.invalid_user_key:
+                                update_notification_preferences(
+                                    connection,
+                                    user_id=reminder.user_id,
+                                    values={"pushover_connection_error_code": "reconnect_required"},
+                                )
+                            summary.failed += 1
+                    continue
+                with internal_job_connection_scope(self.settings.database_url) as connection:
+                    mark_reminder_sent(
+                        connection,
+                        reminder_id=reminder.id,
+                        claim_token=reminder.claim_token or "",
+                        provider_message_id=result.request_id,
+                        sent_at=now_utc,
+                    )
+                summary.sent += 1
+        finally:
+            if apns_client is not None:
+                await apns_client.aclose()
+        return summary
+
+    def _claim_due_reminders_sync(self, now_utc: datetime):
         with internal_job_connection_scope(self.settings.database_url) as connection:
             requeue_expired_claims(connection, now=now_utc)
-            claimed = claim_due_reminders(
+            return claim_due_reminders(
                 connection,
                 now=now_utc,
                 limit=self.settings.reminder_batch_size,
                 claim_timeout_seconds=self.settings.reminder_claim_timeout_seconds,
             )
-        for reminder in claimed:
-            summary.attempted += 1
-            with internal_job_connection_scope(self.settings.database_url) as connection:
-                preferences = get_notification_preferences(connection, user_id=reminder.user_id)
-                task = get_task(connection, user_id=reminder.user_id, task_id=reminder.task_id)
-                user = get_user(connection, reminder.user_id)
-                if (
-                    task is None
-                    or not preferences.pushover_enabled
-                    or not preferences.pushover_task_reminders_enabled
-                    or not preferences.pushover_user_key_encrypted
-                    or user is None
-                ):
-                    cancel_claimed_reminder(
-                        connection, reminder_id=reminder.id, claim_token=reminder.claim_token or ""
-                    )
-                    summary.skipped += 1
-                    continue
-                if task.reminder_at is not None and now_utc > task.reminder_at:
-                    cancel_claimed_reminder(
-                        connection, reminder_id=reminder.id, claim_token=reminder.claim_token or ""
-                    )
-                    summary.skipped += 1
-                    continue
-                if (
+
+    def _prepare_apple_task_sync(self, reminder, claim: str, now: datetime):
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            installation = get_installation(connection, reminder.user_id)
+            if installation is None:
+                return "no_installation", None, None, None
+            current = get_reminder_by_id(connection, reminder_id=reminder.id)
+            if current is None or current.claim_token != claim or current.status != "claimed":
+                return "already_handled", None, None, None
+            task = get_task(connection, user_id=reminder.user_id, task_id=reminder.task_id)
+            user = get_user(connection, reminder.user_id)
+            reminder_at = None
+            if task is not None and task.reminder_at is not None:
+                reminder_at = (
+                    task.reminder_at.replace(tzinfo=UTC)
+                    if task.reminder_at.tzinfo is None
+                    else task.reminder_at
+                )
+            if (
+                not installation.task_alerts
+                or task is None
+                or user is None
+                or task.status != "open"
+                or task.deleted_at is not None
+                or (reminder_at is None and task.reminder_date is None)
+                or (reminder_at is not None and now > reminder_at)
+                or (
                     task.reminder_date is not None
-                    and now_utc.astimezone(ZoneInfo(user.timezone)).date() > task.reminder_date
-                ):
-                    cancel_claimed_reminder(
-                        connection, reminder_id=reminder.id, claim_token=reminder.claim_token or ""
-                    )
-                    summary.skipped += 1
-                    continue
-                encrypted_key = preferences.pushover_user_key_encrypted
-                group = get_group(
-                    connection,
-                    user_id=reminder.user_id,
-                    group_id=task.group_id,
+                    and task.reminder_date < now.astimezone(ZoneInfo(user.timezone)).date()
                 )
-                if group is None:
-                    cancel_claimed_reminder(
-                        connection,
-                        reminder_id=reminder.id,
-                        claim_token=reminder.claim_token or "",
-                    )
-                    summary.skipped += 1
-                    continue
-                task_subtasks = list_subtasks(
-                    connection,
-                    user_id=reminder.user_id,
-                    task_id=reminder.task_id,
-                )
-            try:
-                user_key = self.pushover_service.decrypt_user_key(encrypted_key)
-                task_query = urlencode({"group": "all", "task": reminder.task_id})
-                task_url = (
-                    f"{(self.settings.frontend_app_url or '').rstrip('/')}/tasks?{task_query}"
-                )
-                result = await self.pushover_service.send(
-                    user_key=user_key,
-                    title="Gust task reminder",
-                    message=build_task_reminder_message(
-                        task=task,
-                        group_name=group.name,
-                        subtasks=task_subtasks,
-                        timezone=user.timezone,
-                    ),
-                    url=task_url,
-                    ttl_seconds=6 * 60 * 60 if task.reminder_at is not None else 24 * 60 * 60,
-                    html_enabled=True,
-                )
-            except PushoverDeliveryError as exc:
-                with internal_job_connection_scope(self.settings.database_url) as connection:
-                    if exc.retryable and reminder.send_attempt_count < 2:
-                        delay_minutes = 5 if reminder.send_attempt_count == 0 else 15
-                        requeue_claimed_reminder(
-                            connection,
-                            reminder_id=reminder.id,
-                            claim_token=reminder.claim_token or "",
-                            error_code=exc.error_code,
-                            next_attempt_at=now_utc + timedelta(minutes=delay_minutes),
-                        )
-                        summary.retried += 1
-                    else:
-                        fail_claimed_reminder(
-                            connection,
-                            reminder_id=reminder.id,
-                            claim_token=reminder.claim_token or "",
-                            error_code=exc.error_code,
-                        )
-                        if exc.invalid_user_key:
-                            update_notification_preferences(
-                                connection,
-                                user_id=reminder.user_id,
-                                values={"pushover_connection_error_code": "reconnect_required"},
-                            )
-                        summary.failed += 1
-                continue
-            with internal_job_connection_scope(self.settings.database_url) as connection:
-                mark_reminder_sent(
+            ):
+                cancel_claimed_reminder(connection, reminder_id=reminder.id, claim_token=claim)
+                return "skipped", None, None, None
+            return "send", installation, task, reminder_at
+
+    def _finish_apple_task_error_sync(
+        self, reminder, installation, claim: str, now: datetime, exc: ApplePushError
+    ) -> str:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            if exc.invalid_token:
+                remove_installation(connection, reminder.user_id, token=installation.token)
+            if exc.retryable and reminder.send_attempt_count < 2:
+                requeue_claimed_reminder(
                     connection,
                     reminder_id=reminder.id,
-                    claim_token=reminder.claim_token or "",
-                    provider_message_id=result.request_id,
-                    sent_at=now_utc,
+                    claim_token=claim,
+                    error_code=exc.code,
+                    next_attempt_at=now + timedelta(minutes=5),
                 )
-            summary.sent += 1
-        return summary
+                return "retried"
+            fail_claimed_reminder(
+                connection, reminder_id=reminder.id, claim_token=claim, error_code=exc.code
+            )
+            return "failed"
+
+    def _mark_apple_task_sent_sync(
+        self, reminder_id: str, claim: str, accepted_id: str | None, now: datetime
+    ) -> None:
+        with internal_job_connection_scope(self.settings.database_url) as connection:
+            mark_reminder_sent(
+                connection,
+                reminder_id=reminder_id,
+                claim_token=claim,
+                provider_message_id=accepted_id,
+                sent_at=now,
+            )
+
+    async def _deliver_apple_task(
+        self, push, reminder, now, summary, *, client: httpx.AsyncClient | None = None
+    ) -> bool:
+        claim = reminder.claim_token or ""
+        state, installation, task, reminder_at = await run_blocking(
+            self._prepare_apple_task_sync, reminder, claim, now
+        )
+        if state == "no_installation":
+            return False
+        if state == "already_handled":
+            return True
+        if state == "skipped":
+            summary.skipped += 1
+            return True
+        try:
+            accepted_id = await push.send(
+                installation=installation,
+                body=task.title[:180]
+                if installation.show_task_title
+                else "You have a task reminder.",
+                collapse_id=reminder.id,
+                expires_at=min(
+                    reminder_at or now + timedelta(minutes=30),
+                    now + timedelta(minutes=30),
+                ),
+                task_id=task.id,
+                client=client,
+            )
+        except ApplePushError as exc:
+            outcome = await run_blocking(
+                self._finish_apple_task_error_sync, reminder, installation, claim, now, exc
+            )
+            if outcome == "retried":
+                summary.retried += 1
+            else:
+                summary.failed += 1
+            return True
+        await run_blocking(self._mark_apple_task_sent_sync, reminder.id, claim, accepted_id, now)
+        summary.sent += 1
+        return True
 
     async def _process_user_digest(  # noqa: C901
         self,
@@ -1191,3 +1787,14 @@ class ReminderWorkerService:
                 return "monthly"
             return f"monthly (day {task.recurrence_day_of_month})"
         return task.recurrence_frequency
+
+
+def eligible_digests(now: datetime) -> list[Literal["daily", "weekly"]]:
+    eastern = now.astimezone(DIGEST_TIMEZONE)
+    minutes = eastern.hour * 60 + eastern.minute
+    modes: list[Literal["daily", "weekly"]] = []
+    if 8 * 60 + 30 <= minutes < 10 * 60 + 30:
+        modes.append("daily")
+    if eastern.weekday() == 6 and 9 * 60 <= minutes < 11 * 60:
+        modes.append("weekly")
+    return modes

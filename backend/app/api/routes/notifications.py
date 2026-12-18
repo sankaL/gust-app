@@ -27,6 +27,7 @@ from app.db.repositories import (
     list_open_tasks_with_reminders,
     update_notification_preferences,
 )
+from app.services.apple_push import ApplePush, get_installation
 from app.services.pushover import PushoverDeliveryError, PushoverService, user_key_hint
 from app.services.task_service import TaskService
 
@@ -111,6 +112,20 @@ def _reconcile_task_reminders(
     preferences: NotificationPreferencesRecord,
     settings: Settings,
 ) -> None:
+    apple = get_installation(connection, user_id) if ApplePush(settings).available else None
+    should_notify = (
+        apple.task_alerts
+        if apple is not None
+        else (
+            settings.pushover_notifications_enabled
+            and preferences.pushover_enabled
+            and preferences.pushover_task_reminders_enabled
+            and bool(preferences.pushover_user_key_encrypted)
+        )
+    )
+    if not should_notify:
+        cancel_pending_reminders_for_user(connection, user_id=user_id)
+        return
     now = datetime.now(UTC)
     for task in list_open_tasks_with_reminders(connection, user_id=user_id):
         TaskService._sync_task_reminder(
@@ -157,16 +172,13 @@ def update_notification_settings(
             user_id=session_context.user.id,
             values=values,
         )
-        if not preferences.pushover_enabled or not preferences.pushover_task_reminders_enabled:
-            cancel_pending_reminders_for_user(connection, user_id=session_context.user.id)
-        else:
-            _reconcile_task_reminders(
-                connection=connection,
-                user_id=session_context.user.id,
-                timezone=session_context.user.timezone,
-                preferences=preferences,
-                settings=settings,
-            )
+        _reconcile_task_reminders(
+            connection=connection,
+            user_id=session_context.user.id,
+            timezone=session_context.user.timezone,
+            preferences=preferences,
+            settings=settings,
+        )
     return _response(
         preferences,
         timezone=session_context.user.timezone,
@@ -368,7 +380,6 @@ def disconnect_pushover(
     with user_connection_scope(
         settings.database_url, user_id=session_context.user.id
     ) as connection:
-        cancel_pending_reminders_for_user(connection, user_id=session_context.user.id)
         preferences = update_notification_preferences(
             connection,
             user_id=session_context.user.id,
@@ -379,6 +390,13 @@ def disconnect_pushover(
                 "pushover_verified_at": None,
                 "pushover_connection_error_code": None,
             },
+        )
+        _reconcile_task_reminders(
+            connection=connection,
+            user_id=session_context.user.id,
+            timezone=session_context.user.timezone,
+            preferences=preferences,
+            settings=settings,
         )
     return _response(
         preferences,

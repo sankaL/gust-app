@@ -290,19 +290,40 @@ export function NotificationsProvider({ children }: PropsWithChildren) {
     }
   }, [])
 
+  const notifySuccess = useCallback(
+    (message: string, options?: Omit<NotificationInput, 'type' | 'message'>) => showNotification({ ...options, type: 'success', message }),
+    [showNotification]
+  )
+  const notifyError = useCallback(
+    (message: string, options?: Omit<NotificationInput, 'type' | 'message'>) => showNotification({ ...options, type: 'error', message }),
+    [showNotification]
+  )
+  const notifyWarning = useCallback(
+    (message: string, options?: Omit<NotificationInput, 'type' | 'message'>) => showNotification({ ...options, type: 'warning', message }),
+    [showNotification]
+  )
+  const notifyInfo = useCallback(
+    (message: string, options?: Omit<NotificationInput, 'type' | 'message'>) => showNotification({ ...options, type: 'info', message }),
+    [showNotification]
+  )
+  const notifyLoading = useCallback(
+    (message: string, options?: Omit<NotificationInput, 'type' | 'message'>) => showNotification({ ...options, type: 'loading', message }),
+    [showNotification]
+  )
+
   const value = useMemo<NotificationContextValue>(
     () => ({
       notifications,
       showNotification,
       updateNotification,
       dismissNotification,
-      notifySuccess: (message, options) => showNotification({ ...options, type: 'success', message }),
-      notifyError: (message, options) => showNotification({ ...options, type: 'error', message }),
-      notifyWarning: (message, options) => showNotification({ ...options, type: 'warning', message }),
-      notifyInfo: (message, options) => showNotification({ ...options, type: 'info', message }),
-      notifyLoading: (message, options) => showNotification({ ...options, type: 'loading', message }),
+      notifySuccess,
+      notifyError,
+      notifyWarning,
+      notifyInfo,
+      notifyLoading,
     }),
-    [dismissNotification, notifications, showNotification, updateNotification]
+    [dismissNotification, notifications, notifyError, notifyInfo, notifyLoading, notifySuccess, notifyWarning, showNotification, updateNotification]
   )
 
   return (

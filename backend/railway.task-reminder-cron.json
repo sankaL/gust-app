@@ -6,7 +6,7 @@
     "buildContext": "backend"
   },
   "deploy": {
-    "startCommand": "/app/.venv/bin/python -m app.ops.run_reminders --mode task",
+    "startCommand": "/app/.venv/bin/python -m app.ops.run_reminders --mode scheduled",
     "cronSchedule": "*/5 * * * *",
     "restartPolicyType": "NEVER"
   }

@@ -37,7 +37,9 @@ digest_dispatch_status = sa.Enum(
     name="digest_dispatch_status",
     native_enum=False,
 )
-notification_channel = sa.Enum("email", "pushover", name="notification_channel", native_enum=False)
+notification_channel = sa.Enum(
+    "email", "pushover", "apple", name="notification_channel", native_enum=False
+)
 recurrence_frequency = sa.Enum(
     "daily",
     "weekly",
@@ -216,6 +218,10 @@ captures = sa.Table(
     sa.Column("tasks_created_count", sa.Integer(), nullable=False, server_default="0"),
     sa.Column("tasks_skipped_count", sa.Integer(), nullable=False, server_default="0"),
     sa.Column("error_code", sa.Text(), nullable=True),
+    sa.Column("client_capture_id", sa.Uuid(as_uuid=False)),
+    sa.Column("payload_fingerprint", sa.String(64)),
+    sa.Column("ai_selection", sa.JSON()),
+    sa.Column("processing_finished", sa.Boolean(), nullable=False, server_default=sa.false()),
     sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
     sa.Column(
         "created_at", sa.DateTime(timezone=True), nullable=False, server_default=timestamp_default
@@ -317,6 +323,7 @@ digest_dispatches = sa.Table(
     sa.Column(
         "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=timestamp_default
     ),
+    sa.Column("retry_payload", sa.JSON(none_as_null=True)),
 )
 
 rate_limit_counters = sa.Table(
@@ -487,4 +494,46 @@ sa.Index(
     unique=True,
     postgresql_where=mcp_audit_events.c.idempotency_key.is_not(None),
     sqlite_where=mcp_audit_events.c.idempotency_key.is_not(None),
+)
+
+sa.Index(
+    "uq_captures_owner_client_id",
+    captures.c.user_id,
+    captures.c.client_capture_id,
+    unique=True,
+    postgresql_where=captures.c.client_capture_id.is_not(None),
+    sqlite_where=captures.c.client_capture_id.is_not(None),
+)
+
+ai_preferences = sa.Table(
+    "ai_preferences",
+    metadata,
+    sa.Column(
+        "user_id",
+        sa.Uuid(as_uuid=False),
+        sa.ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    sa.Column("selection", sa.JSON(), nullable=False),
+)
+
+apple_installations = sa.Table(
+    "apple_installations",
+    metadata,
+    sa.Column(
+        "user_id",
+        sa.Uuid(as_uuid=False),
+        sa.ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    sa.Column("token", sa.Text(), nullable=False),
+    sa.Column("environment", sa.String(12), nullable=False),
+    sa.Column("task_alerts", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("daily_alerts", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("weekly_alerts", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.Column("show_task_title", sa.Boolean(), nullable=False, server_default=sa.false()),
+    sa.CheckConstraint(
+        "environment IN ('development', 'production')",
+        name="ck_apple_installations_environment",
+    ),
 )

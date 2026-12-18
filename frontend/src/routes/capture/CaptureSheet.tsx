@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, CheckCheck, Inbox, Keyboard, Mic, SearchX } from 'lucide-react'
 
+import { gustNative, iosBuild } from '../../lib/ios'
 import { Button } from '../../components/Button'
 import { ExtractedTaskCard } from '../../components/ExtractedTaskCard'
 import { useNotifications } from '../../components/Notifications'
@@ -20,7 +21,7 @@ const PROCESSING_MESSAGES = ['Listening back to your note…', 'Pulling out acti
 
 function capturePhase(controller: CaptureController): CapturePhase {
   if (controller.recorder.isRecording) return 'recording'
-  if (controller.mutations.voice.isPending || controller.mutations.text.isPending) return 'processing'
+  if (controller.mutations.voice.isPending || controller.mutations.nativeVoice.isPending || controller.mutations.text.isPending) return 'processing'
   if (controller.state.showStaging && controller.state.reviewCaptureId) return 'review'
   return 'compose'
 }
@@ -73,7 +74,7 @@ function CaptureErrors({ permissionError, transcriptionError, canRetry, onRetry,
   if (!permissionError && !transcriptionError) return null
   return (
     <div className="animate-rise-in space-y-2">
-      {permissionError ? <InlineNotice tone="warning" role="alert">{permissionError}</InlineNotice> : null}
+      {permissionError ? <InlineNotice tone="warning" role="alert" action={iosBuild && permissionError.includes("microphone access") ? <Button variant="secondary" onClick={() => void gustNative.openSettings().catch(() => undefined)}>Open Settings</Button> : undefined}>{permissionError}</InlineNotice> : null}
       {transcriptionError ? (
         <InlineNotice
           tone="error"
@@ -115,6 +116,24 @@ function ComposeView({ controller }: { controller: CaptureController }) {
         onRetry={controller.retryVoice}
         onDismiss={() => state.setTranscriptionError(null)}
       />
+      {iosBuild && controller.native.drafts.length > 0 ? (
+        <details className="rounded-card bg-surface-container-high px-4 py-3 text-left">
+          <summary className="min-h-8 cursor-pointer font-semibold">Saved recordings ({controller.native.drafts.length})</summary>
+          <ul className="space-y-3">
+            {controller.native.drafts.map((draft) => (
+              <li key={draft.id} className="space-y-2 border-t border-outline/30 pt-3">
+                <p className="text-sm">{new Date(draft.recordedAt).toLocaleString()} · {draft.state === 'review' ? 'Ready to review' : draft.state === 'interrupted' ? 'Interrupted' : 'Saved on iPhone'}</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="secondary" size="sm" onClick={() => void controller.processDraft(draft)}>{draft.state === 'interrupted' ? 'Use saved audio' : draft.state === 'review' ? 'Review' : 'Process'}</Button>
+                  {draft.kind === 'voice' && draft.state !== 'interrupted' ? <Button variant="secondary" size="sm" onClick={() => void gustNative.play({ id: draft.id }).catch(() => controller.state.setTranscriptionError({ message: 'This recording could not play.', requestId: null, canRetry: false }))}>Play / Stop</Button> : null}
+                  <Button variant="ghost" size="sm" onClick={() => void gustNative.shareDraft({ id: draft.id }).catch(() => controller.state.setTranscriptionError({ message: 'This draft could not be exported.', requestId: null, canRetry: false }))}>Export</Button>
+                  <Button variant="ghost" size="sm" onClick={() => { if (window.confirm('Discard this saved recording?')) void controller.discardDraft(draft.id) }}>Discard</Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       {mode === 'speak' ? (
         <div key="speak" className="animate-fade-in flex flex-1 flex-col items-center justify-center gap-2 text-center">
           <VoiceOrb state={recorder.isLoading ? 'starting' : 'idle'} stream={null} disabled={recorder.isLoading} onClick={() => void controller.startRecording()} label="Start recording" />
@@ -144,17 +163,19 @@ function ComposeView({ controller }: { controller: CaptureController }) {
 }
 
 function RecordingView({ controller }: { controller: CaptureController }) {
-  const elapsed = useElapsedSeconds(true)
+  const wallClock = useElapsedSeconds(!iosBuild)
+  const seconds = Math.floor(controller.native.seconds)
+  const elapsed = iosBuild ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : wallClock
   return (
     <div className="animate-fade-in flex min-h-full flex-col items-center justify-center gap-3 pb-2 text-center">
-      <VoiceOrb state="recording" stream={controller.recorder.stream} onClick={() => controller.recorder.stop()} label="Stop recording" />
+      <VoiceOrb state="recording" nativeLevel={iosBuild ? controller.native.level : undefined} stream={controller.recorder.stream} onClick={() => controller.recorder.stop()} label={iosBuild ? "Stop & Save" : "Stop recording"} />
       <div className="flex items-center gap-2.5" role="status" aria-live="polite">
         <LiveBars />
         <p className="font-display text-2xl font-extrabold tabular-nums tracking-[-0.02em] text-on-surface">{elapsed}</p>
       </div>
       <p className="font-body text-sm text-on-surface-variant">Recording… tap the orb when you&apos;re done</p>
       <div className="mt-3 flex items-center gap-2">
-        <Button variant="ghost" size="sm" onClick={controller.cancelRecording}>Discard</Button>
+        <Button variant="ghost" size="sm" onClick={controller.cancelRecording}>{iosBuild ? "Keep partial recording" : "Discard"}</Button>
         <Button variant="secondary" size="sm" onClick={() => { controller.cancelRecording(); controller.state.setTextExpanded(true) }}>
           <Keyboard className="h-4 w-4" strokeWidth={2.2} />Type instead
         </Button>
@@ -183,6 +204,26 @@ function ProcessingView({ isVoice }: { isVoice: boolean }) {
   )
 }
 
+function TranscriptEditor({ controller }: { controller: CaptureController }) {
+  const { transcript, reviewCaptureId } = controller.state
+  const [edited, setEdited] = useState(transcript)
+  const { reExtract } = controller.mutations
+  useEffect(() => { setEdited(transcript) }, [transcript])
+  return (
+    <details className="rounded-card bg-surface-container-high px-4 py-3">
+      <summary className="cursor-pointer font-semibold">Transcript</summary>
+      <label className="mt-2 block text-sm">
+        <span className="sr-only">Edit transcript</span>
+        <textarea className="w-full rounded-card bg-surface px-3 py-2 leading-6"
+          value={edited} onChange={(event) => setEdited(event.target.value)} maxLength={20_000} rows={4} />
+      </label>
+      <Button variant="secondary" disabled={!reviewCaptureId || !edited.trim() || reExtract.isPending}
+        onClick={() => { if (reviewCaptureId) reExtract.mutate({ captureId: reviewCaptureId, text: edited }) }}>Organize again</Button>
+      {reExtract.isError ? <p className="mt-2 text-sm" role="alert">Could not organize the edited transcript. Your earlier proposals are still in Review.</p> : null}
+    </details>
+  )
+}
+
 function ReviewView({ controller, tasks, handledCount, isLoading, olderPendingCount, onOpenReview, onFinish }: { controller: CaptureController; tasks: ExtractedTask[]; handledCount: number; isLoading: boolean; olderPendingCount: number; onOpenReview: () => void; onFinish: () => void }) {
   return (
     <div className="space-y-4">
@@ -196,6 +237,11 @@ function ReviewView({ controller, tasks, handledCount, isLoading, olderPendingCo
         <EmptyState bare icon={SearchX} title="No newly captured tasks to review" action={<Button variant="soft" onClick={() => void controller.completeReview()}>Capture something else</Button>}>
           Gust didn&apos;t find anything actionable. Try again with a little more detail.
         </EmptyState>
+      ) : null}
+      {iosBuild && controller.state.transcript ? <TranscriptEditor key={controller.state.reviewCaptureId} controller={controller} /> : null}
+      {iosBuild && controller.state.transcriptionError ? (
+        <CaptureErrors permissionError={null} transcriptionError={controller.state.transcriptionError}
+          canRetry={controller.canRetry} onRetry={controller.retryVoice} onDismiss={() => controller.state.setTranscriptionError(null)} />
       ) : null}
       <ExtractedTaskList tasks={tasks} onApprove={controller.review.approve} onDiscard={controller.review.discard} onOpen={controller.state.setEditTask} />
       {olderPendingCount > 0 ? (
@@ -224,7 +270,7 @@ function useLaunchMode({ open, launchMode, controller, onConsumeLaunchMode }: { 
     onConsumeLaunchMode()
     const current = controllerRef.current
     if (launchMode === 'type') { current.state.setTextExpanded(true); return }
-    if (current.recorder.isRecording || current.mutations.voice.isPending || current.mutations.text.isPending) return
+    if (current.recorder.isRecording || current.mutations.voice.isPending || current.mutations.nativeVoice.isPending || current.mutations.text.isPending) return
     // A failed capture is still on screen: show it (with Retry) instead of starting over and dropping the retry audio.
     if (current.state.transcriptionError || (current.mutations.text.isError && current.state.textCaptureError)) return
     current.state.setTextExpanded(false)
@@ -319,7 +365,7 @@ export function CaptureSheet({ controller, open, launchMode, onConsumeLaunchMode
     >
       {phase === 'compose' ? <ComposeView controller={controller} /> : null}
       {phase === 'recording' ? <RecordingView controller={controller} /> : null}
-      {phase === 'processing' ? <ProcessingView isVoice={controller.mutations.voice.isPending} /> : null}
+      {phase === 'processing' ? <ProcessingView isVoice={controller.mutations.voice.isPending || controller.mutations.nativeVoice.isPending} /> : null}
       {phase === 'review' ? <ReviewView controller={controller} tasks={reviewTasks} handledCount={queries.extractedTasks.length - reviewTasks.length} isLoading={isReviewLoading} olderPendingCount={queries.visiblePending.length} onOpenReview={onOpenReview} onFinish={finishReview} /> : null}
     </BottomSheet>
   )

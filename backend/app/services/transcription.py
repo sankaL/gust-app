@@ -30,6 +30,7 @@ _QUOTA_ERROR_MARKERS = (
     "credit balance",
     "billing",
     "payment required",
+    "quota",
 )
 # OpenRouter infers the audio format from the upload's extension. Browser recorders on iOS emit
 # audio-only MP4, which is the m4a container, so name it that way.
@@ -181,8 +182,15 @@ class OpenRouterTranscriptionService:
         status_code = response.status_code
         message, error_type, error_code = _provider_error_details(response)
         lowered = message.lower()
+        is_quota = (
+            status_code == 402
+            or (error_code or "").lower() == "quota_exceeded"
+            or any(marker in lowered for marker in _QUOTA_ERROR_MARKERS)
+        )
 
-        if status_code in {401, 403, 404} or error_type == "invalid_model":
+        if is_quota:
+            failure_reason: TranscriptionFailureReason = "quota_exceeded"
+        elif status_code in {401, 403, 404} or error_type == "invalid_model":
             logger.warning(
                 "transcription_provider_auth_failed",
                 extra={
@@ -195,8 +203,6 @@ class OpenRouterTranscriptionService:
             return InvalidConfigurationError(
                 "Voice transcription is not configured correctly. Please contact the administrator."
             )
-        if status_code == 402 or any(marker in lowered for marker in _QUOTA_ERROR_MARKERS):
-            failure_reason: TranscriptionFailureReason = "quota_exceeded"
         elif status_code == 429 or status_code >= 500:
             failure_reason = "provider_unavailable"
         else:
@@ -241,12 +247,16 @@ def _provider_error_details(response: httpx.Response) -> tuple[str, str | None, 
         return "", None, None
     if not isinstance(payload, dict):
         return "", None, None
-    # OpenRouter nests errors as {"error": {"code", "message", "metadata"}}.
+    # OpenRouter nests errors under {"error": {...}}; ElevenLabs uses {"detail": {...} | "..."}.
     if isinstance(payload.get("error"), dict):
         payload = payload["error"]
+    elif isinstance(payload.get("detail"), dict):
+        payload = payload["detail"]
+    elif isinstance(payload.get("detail"), str):
+        return payload["detail"], None, None
     message = payload.get("message")
     error_type = payload.get("type")
-    error_code = payload.get("code")
+    error_code = payload.get("code") or payload.get("status")
     return (
         message if isinstance(message, str) else "",
         error_type.strip() if isinstance(error_type, str) and error_type.strip() else None,
@@ -267,3 +277,31 @@ def _filename_extension(filename: str) -> str | None:
         return None
     extension = lowered.rsplit(".", maxsplit=1)[-1]
     return extension[:16] if extension else None
+
+
+class ElevenLabsTranscriptionService(OpenRouterTranscriptionService):
+    """Batch transcription through ElevenLabs using a server-only key."""
+
+    provider_name = "elevenlabs"
+
+    def ensure_configured(self) -> None:
+        if (
+            not self.settings.elevenlabs_api_key
+            or not self.settings.elevenlabs_api_key.get_secret_value().strip()
+        ):
+            raise InvalidConfigurationError("ElevenLabs transcription is unavailable.")
+
+    async def _post(
+        self, client: httpx.AsyncClient, audio_bytes: bytes, filename: str, content_type: str
+    ) -> httpx.Response:
+        key = self.settings.elevenlabs_api_key
+        raw = key.get_secret_value().strip() if key is not None else ""
+        if not raw:
+            raise InvalidConfigurationError("ElevenLabs transcription is unavailable.")
+        return await client.post(
+            "https://api.elevenlabs.io/v1/speech-to-text",
+            headers={"xi-api-key": raw},
+            data={"model_id": "scribe_v2", "timestamps_granularity": "none"},
+            files={"file": (_upload_filename(filename), audio_bytes, content_type)},
+            timeout=self.settings.transcription_timeout_seconds,
+        )

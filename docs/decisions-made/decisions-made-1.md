@@ -1,5 +1,20 @@
 # Decisions Made
 
+## 2026-12-17 23:48 EST
+
+- Implemented the full pre-enrollment Gust iOS foundation while waiting for Apple Developer enrollment confirmation, keeping production untouched (`COMBINED_WORKER_ENABLED=false`, Pushover/web clients compatible, and no legacy service/code deletions yet).
+- Kept iOS session tokens strictly out of WebView storage by routing all API requests through a Swift Keychain-backed transport (`GustTransport`) with fixed origin (`capacitor://localhost`), route/method allowlisting, no off-host redirects, and `URLSession` background uploads (`GustBackgroundUpload`) reconciled via `(user_id, client_capture_id)` + SHA-256 payload fingerprints.
+- Separated capture transcript expiry (7 days) from pending Review proposal lifetime in `delete_expired_captures`, retaining minimal iPhone replay receipts for 30 days past expiry so delayed replays never duplicate tasks and unapproved proposals never cascade-delete.
+- Made `disconnect_pushover` reconcile reminders through the same Apple-or-Pushover check as settings updates so disconnecting Pushover during cutover never cancels active Apple Push reminders.
+- Named the new migration `0021_ios_capture_delivery` RLS policies `ai_preferences_actor_rls` and `apple_installations_actor_rls` and added them (plus `notification_preferences`) to `scripts/prod/check-postgres-rls.py` to keep production RLS verification uniform.
+
+## 2026-12-17 23:12 EST
+
+- The owner chose a private iPhone-only release using Parley’s approach. The existing backend and Muse agent access stay. Retire the public web client and Pushover after the phone takes over.
+- For brain dumps, save on the phone first, transcribe and organize automatically, then wait for approval of the proposed tasks. Microphone permission and approval of task creation are separate decisions. Existing direct Muse writes keep their current behavior.
+- Use Apple push for server-side reminders so Muse changes take effect while Gust is closed. Keep scheduled email summaries optional, with Muse Ember 1.1 as the requested starting model.
+- These choices guide the [iPhone plan](../plans/gust-ios-plan.md). The service consolidation, estimates and cutover steps are proposals. The running system is unchanged.
+
 ## 2026-11-07 07:51:49 EST
 
 - Built agent access over MCP so the owner's Meta Muse agent can read and change Gust tasks, subtasks and groups without opening the app. The owner chose per-user tokens from Settings, writes that go straight in (no review queue), and full CRUD on all three. Plan: `docs/plans/muse-mcp-agent-access-plan.md`.

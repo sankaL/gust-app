@@ -1,12 +1,15 @@
-import { useMemo } from 'react'
-import { Navigate, Outlet, useLocation } from 'react-router-dom'
+import { useEffect, useMemo } from 'react'
+import { Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 
 import { useAppShellController } from '../hooks/useAppShellController'
 import { useDeviceRedirect } from '../hooks/useDeviceRedirect'
 import { useShellSheets } from '../hooks/useShellSheets'
-import type { SessionStatus } from '../lib/api'
+import { gustNative, iosBuild } from '../lib/ios'
+import { useNotifications } from './Notifications'
+import { ApiError, type SessionStatus } from '../lib/api'
 import { resolveLoginPath } from '../lib/sessionPresentation'
 import { CaptureEditModal } from '../routes/capture/CaptureView'
+import { OfflineCapture } from '../routes/capture/OfflineCapture'
 import { CaptureSheet } from '../routes/capture/CaptureSheet'
 import { ReviewSheet } from '../routes/capture/ReviewSheet'
 import { useCaptureController } from '../routes/capture/useCaptureController'
@@ -23,6 +26,14 @@ export function AppShell() {
   const { sessionQuery } = controller
 
   if (sessionQuery.isLoading) return <AppShellLoading />
+  const isAuthRejection = sessionQuery.error instanceof ApiError && (
+    sessionQuery.error.code === 'auth_email_not_allowed' ||
+    sessionQuery.error.status === 401 ||
+    sessionQuery.error.status === 403
+  )
+  if (iosBuild && sessionQuery.isError && !isAuthRejection) {
+    return <OfflineCapture onReconnect={() => void sessionQuery.refetch()} />
+  }
   const loginPath = resolveLoginPath(sessionQuery, location.pathname, location.search)
   if (loginPath) return <Navigate to={loginPath} replace />
   if (!controller.timezoneSync.isReady) return <TimezoneSyncGate isError={controller.timezoneSync.isError} onRetry={() => void controller.timezoneSync.retry()} />
@@ -32,9 +43,15 @@ export function AppShell() {
 function SignedInShell({ controller, session }: { controller: ReturnType<typeof useAppShellController>; session: SessionStatus }) {
   const { pathname } = useLocation()
   const sheets = useShellSheets()
+  useAppleTaskNavigation()
   const capture = useCaptureController({ isActive: sheets.activeSheet === 'capture' || sheets.activeSheet === 'review' })
   const pendingReviewCount = capture.queries.pendingTasks.length
   const { openSheet } = sheets
+  useEffect(() => {
+    if (iosBuild && capture.native.isRecording && sheets.activeSheet !== 'capture') {
+      openSheet('capture')
+    }
+  }, [capture.native.isRecording, openSheet, sheets.activeSheet])
   const shellContext = useMemo(
     () => ({ topBarAction: controller.topBarAction, pendingReviewCount, openSheet }),
     [controller.topBarAction, openSheet, pendingReviewCount]
@@ -90,4 +107,23 @@ function SignedInShell({ controller, session }: { controller: ReturnType<typeof 
       </MobileShellContext.Provider>
     </div>
   )
+}
+
+function useAppleTaskNavigation() {
+  const navigate = useNavigate()
+  const { notifyError } = useNotifications()
+  useEffect(() => {
+    if (!iosBuild) return
+    let active = true
+    const open = () => void gustNative.takePushTask().then(({ taskId }) => {
+      if (active && taskId) void navigate(`/tasks?group=all&task=${encodeURIComponent(taskId)}`)
+    }).catch(() => { if (active) notifyError('Gust could not open the reminder.') })
+    const subscription = gustNative.addListener('pushChanged', open)
+    void subscription.catch(() => { if (active) notifyError('Gust could not listen for reminder taps.') })
+    open()
+    return () => {
+      active = false
+      void subscription.then((handle) => handle.remove()).catch(() => undefined)
+    }
+  }, [navigate, notifyError])
 }

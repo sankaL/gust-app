@@ -26,7 +26,7 @@ COMPOSE_SERVICE_PORTS = {
 LOCAL_ENV_DEFAULTS = {
     "APP_ENV": "development",
     "GUST_DEV_MODE": "true",
-    "REQUIRED_ALEMBIC_REVISION": "0020_mcp_agent_access",
+    "REQUIRED_ALEMBIC_REVISION": "0021_ios_capture_delivery",
     "RUN_STARTUP_CHECKS": "true",
     "LOG_LEVEL": "INFO",
     "SESSION_COOKIE_SECURE": "false",
