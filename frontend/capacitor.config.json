@@ -3,6 +3,6 @@
   "appName": "Gust",
   "webDir": "dist-ios",
   "loggingBehavior": "none",
-  "ios": { "contentInset": "never" },
+  "ios": { "contentInset": "never", "handleApplicationNotifications": false },
   "server": { "hostname": "localhost" }
 }
