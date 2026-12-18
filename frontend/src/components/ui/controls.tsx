@@ -125,7 +125,7 @@ export function SegmentedControl<T extends string>({ label, options, value, onCh
             onClick={() => onChange(option.value)}
             className={`relative z-10 flex h-9 items-center justify-center gap-1.5 rounded-pill font-body text-[0.8rem] font-semibold outline-none transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-primary/60 ${selected ? 'text-on-surface' : 'text-on-surface-variant hover:text-on-surface'}`}
           >
-            {Icon ? <Icon aria-hidden="true" className="h-4 w-4" strokeWidth={2} /> : null}
+            {Icon ? <Icon aria-hidden="true" className="h-[1rem] w-[1rem]" strokeWidth={2} /> : null}
             {option.label}
           </button>
         )
@@ -142,7 +142,7 @@ export function SectionLabel({ icon: Icon, children, count, tone = 'default', as
   return (
     <div className="flex items-center justify-between gap-3 px-1">
       <Heading className={`flex items-center gap-2 font-display text-[0.94rem] font-semibold tracking-[-0.01em] dark:font-body dark:text-[0.76rem] dark:font-medium dark:uppercase dark:tracking-[0.14em] ${tone === 'alert' ? 'text-tertiary' : 'text-on-surface dark:text-on-surface-variant'}`}>
-        {Icon ? <Icon aria-hidden="true" className="h-4 w-4" strokeWidth={2} /> : null}
+        {Icon ? <Icon aria-hidden="true" className="h-[1rem] w-[1rem]" strokeWidth={2} /> : null}
         {children}
       </Heading>
       {count !== undefined ? <span className="font-body text-xs font-medium text-on-surface-variant">{count} {count === 1 ? 'task' : 'tasks'}</span> : null}

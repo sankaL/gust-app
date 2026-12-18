@@ -45,11 +45,18 @@ def default_selection(settings: Settings) -> ModelSelection:
 
 
 def parse_stored_selection(raw: object, settings: Settings) -> ModelSelection:
+    defaults = default_selection(settings).model_dump()
     if not isinstance(raw, dict):
-        return default_selection(settings)
-    normalized = dict(raw)
-    if normalized.get("dictation") == "voxtral":
-        normalized["dictation"] = "openrouter_scribe"
+        return ModelSelection.model_validate(defaults)
+    available = options(settings)
+    normalized = dict(defaults)
+    for job, default_val in defaults.items():
+        if job not in raw:
+            continue
+        value = raw[job]
+        if job == "dictation" and value == "voxtral":
+            value = "openrouter_scribe"
+        normalized[job] = value if value in available[job] else default_val
     return ModelSelection.model_validate(normalized)
 
 

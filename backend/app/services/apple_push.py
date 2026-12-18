@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -19,6 +21,7 @@ from app.core.errors import InvalidConfigurationError
 from app.core.settings import Settings
 from app.db.schema import apple_installations
 
+logger = logging.getLogger("gust.api")
 PUSH_PREFERENCES = ("task_alerts", "daily_alerts", "weekly_alerts", "show_task_title")
 APNS_HOSTS = {
     "development": "api.sandbox.push.apple.com",
@@ -30,11 +33,21 @@ _jwt_cache: dict[tuple[str, str, str], tuple[datetime, str]] = {}
 
 
 class ApplePushError(Exception):
-    def __init__(self, code: str, *, retryable: bool = False, invalid_token: bool = False):
+    def __init__(
+        self,
+        code: str,
+        *,
+        retryable: bool = False,
+        invalid_token: bool = False,
+        status_code: int | None = None,
+        reason: str | None = None,
+    ):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
         self.invalid_token = invalid_token
+        self.status_code = status_code
+        self.reason = reason
 
 
 def _clean(value: str | None) -> str | None:
@@ -88,13 +101,28 @@ class ApplePush:
         except ValueError as exc:
             raise InvalidConfigurationError("Apple notifications are unavailable.") from exc
 
-    def _bearer_token(self) -> str:
+    def _jwt_cache_key(self) -> tuple[str, str, str] | None:
         team_id = _clean(self.settings.apns_team_id)
         key_id = _clean(self.settings.apns_key_id)
         pem = self._private_key_pem()
         if not (team_id and key_id and pem):
+            return None
+        pem_digest = hashlib.sha256(pem.encode()).hexdigest()
+        return (team_id, key_id, pem_digest)
+
+    def _evict_cached_jwt(self) -> None:
+        cache_key = self._jwt_cache_key()
+        if cache_key is not None:
+            with _jwt_cache_lock:
+                _jwt_cache.pop(cache_key, None)
+
+    def _bearer_token(self) -> str:
+        team_id = _clean(self.settings.apns_team_id)
+        key_id = _clean(self.settings.apns_key_id)
+        pem = self._private_key_pem()
+        cache_key = self._jwt_cache_key()
+        if not (team_id and key_id and pem and cache_key):
             raise InvalidConfigurationError("Apple notifications are unavailable.")
-        cache_key = (team_id, key_id, pem)
         now = datetime.now(UTC)
         with _jwt_cache_lock:
             cached = _jwt_cache.get(cache_key)
@@ -124,14 +152,31 @@ class ApplePush:
     ) -> str | None:
         if not self.available or expires_at <= datetime.now(UTC) - timedelta(seconds=5):
             raise ApplePushError("apple_push_unavailable")
-        host = APNS_HOSTS.get(getattr(installation, "environment", None))
+        environment = getattr(installation, "environment", None)
+        host = APNS_HOSTS.get(environment)
         topic = _clean(self.settings.apns_topic)
         if host is None or topic is None:
+            logger.warning(
+                "apple_push_invalid_config",
+                extra={
+                    "event": "apple_push_invalid_config",
+                    "environment": environment,
+                    "has_topic": topic is not None,
+                },
+            )
             raise ApplePushError("apple_push_invalid_config")
         try:
             token = self._cipher().decrypt(installation.token.encode()).decode()
             bearer = self._bearer_token()
-        except (ValueError, InvalidToken, InvalidConfigurationError, jwt.PyJWTError):
+        except (ValueError, InvalidToken, InvalidConfigurationError, jwt.PyJWTError) as exc:
+            logger.warning(
+                "apple_push_credential_error",
+                extra={
+                    "event": "apple_push_credential_error",
+                    "environment": environment,
+                    "error_type": type(exc).__name__,
+                },
+            )
             raise ApplePushError("apple_push_invalid_config") from None
         payload: dict[str, object] = {
             "aps": {"alert": {"title": "Gust", "body": body}, "sound": "default"}
@@ -161,19 +206,51 @@ class ApplePush:
                     result = await owned_client.post(
                         f"https://{host}/3/device/{token}", headers=headers, json=payload
                     )
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "apple_push_network_error",
+                extra={
+                    "event": "apple_push_network_error",
+                    "environment": environment,
+                    "error_type": type(exc).__name__,
+                },
+            )
             raise ApplePushError("apple_push_network", retryable=True) from None
         if result.status_code == 200:
             return result.headers.get("apns-id")
         try:
-            reason = result.json().get("reason")
+            raw_reason = result.json().get("reason")
+            reason = raw_reason if isinstance(raw_reason, str) else None
         except (ValueError, AttributeError):
             reason = None
+        if reason == "ExpiredProviderToken":
+            self._evict_cached_jwt()
+        retryable = (
+            result.status_code == 429
+            or result.status_code >= 500
+            or reason == "ExpiredProviderToken"
+        )
+        invalid_token = result.status_code == 410 or reason in {
+            "BadDeviceToken",
+            "DeviceTokenNotForTopic",
+        }
+        logger.warning(
+            "apple_push_rejected",
+            extra={
+                "event": "apple_push_rejected",
+                "environment": environment,
+                "status_code": result.status_code,
+                "apns_reason": reason,
+                "invalid_token": invalid_token,
+                "retryable": retryable,
+            },
+        )
         raise ApplePushError(
             "apple_push_rejected",
-            retryable=result.status_code == 429 or result.status_code >= 500,
-            invalid_token=result.status_code == 410
-            or reason in {"BadDeviceToken", "DeviceTokenNotForTopic"},
+            retryable=retryable,
+            invalid_token=invalid_token,
+            status_code=result.status_code,
+            reason=reason,
         )
 
 

@@ -9,6 +9,7 @@ import re
 
 import httpx
 
+from app.core.errors import ConfigurationError
 from app.core.settings import Settings
 from app.services.extraction import (
     ClaudeExtractionService,
@@ -38,12 +39,22 @@ def _strip_json_fences(raw: str) -> str:
     return match.group(1).strip() if match else stripped
 
 
+_QUOTA_ERROR_MARKERS = (
+    "insufficient funds",
+    "insufficient credit",
+    "credit balance",
+    "billing",
+    "payment required",
+    "quota",
+)
+
+
 async def complete(
     settings: Settings, *, model: str, system: str, content: str, max_tokens: int, timeout: float
 ) -> str:
     api_key = settings.openrouter_api_key.strip() if settings.openrouter_api_key else ""
     if not api_key:
-        raise ExtractionServiceError("OpenRouter is unavailable.")
+        raise ConfigurationError("OpenRouter is not configured.")
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(
             "https://openrouter.ai/api/v1/chat/completions",
@@ -55,6 +66,7 @@ async def complete(
                     {"role": "user", "content": content},
                 ],
                 "max_tokens": max_tokens,
+                "reasoning": {"enabled": False},
                 "response_format": {"type": "json_object"},
             },
         )
@@ -67,6 +79,23 @@ async def complete(
         if not isinstance(message, str):
             raise ValueError("Missing completion text")
         return _strip_json_fences(message)
+
+
+def _is_quota_http_error(response: httpx.Response) -> bool:
+    if response.status_code == 402:
+        return True
+    if response.status_code != 400:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+        message = payload["error"].get("message")
+        if isinstance(message, str):
+            lowered = message.lower()
+            return any(marker in lowered for marker in _QUOTA_ERROR_MARKERS)
+    return False
 
 
 class OpenRouterChatExtractionService(ClaudeExtractionService):
@@ -92,22 +121,30 @@ class OpenRouterChatExtractionService(ClaudeExtractionService):
                 + json.dumps(_WirePayload.model_json_schema()),
                 content=prompt,
                 max_tokens=self.settings.extraction_max_output_tokens,
-                timeout=15,
+                timeout=self.settings.extraction_timeout_seconds,
             )
             return _to_extractor_payload(
                 _WirePayload.model_validate_json(result), request.groups
             ).model_dump()
-        except ExtractorMalformedResponseError:
+        except (ConfigurationError, ExtractorMalformedResponseError):
             raise
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
+            logger.warning(
+                "openrouter_extraction_http_error",
+                extra={
+                    "event": "openrouter_extraction_http_error",
+                    "model": self.model,
+                    "provider_status_code": status,
+                },
+            )
             if status == 401:
                 raise ExtractionProviderAccountError(
                     "Extraction provider rejected the configured API key.",
-                    failure_reason="config_invalid",
+                    failure_reason="credentials_invalid",
                     provider_status_code=status,
                 ) from exc
-            if status == 402:
+            if _is_quota_http_error(exc.response):
                 raise ExtractionProviderAccountError(
                     "Extraction provider quota exceeded.",
                     failure_reason="quota_exceeded",
@@ -115,8 +152,24 @@ class OpenRouterChatExtractionService(ClaudeExtractionService):
                 ) from exc
             raise ExtractionServiceError("Extraction provider is unavailable.") from exc
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            logger.warning(
+                "openrouter_extraction_malformed",
+                extra={
+                    "event": "openrouter_extraction_malformed",
+                    "model": self.model,
+                    "error_type": type(exc).__name__,
+                },
+            )
             raise ExtractorMalformedResponseError("Invalid model response.") from exc
         except httpx.HTTPError as exc:
+            logger.warning(
+                "openrouter_extraction_network_error",
+                extra={
+                    "event": "openrouter_extraction_network_error",
+                    "model": self.model,
+                    "error_type": type(exc).__name__,
+                },
+            )
             raise ExtractionServiceError("Extraction provider is unavailable.") from exc
 
 
@@ -134,16 +187,17 @@ async def categorize(
     model: str = DECISION_MODELS["jev"],
 ) -> None:
     api_key = settings.openrouter_api_key.strip() if settings.openrouter_api_key else ""
+    non_inbox_groups = [group for group in groups if str(group["id"]) != inbox_id]
     criteria = {
         str(group["id"]): f"{group['name']} – {group.get('description') or ''}"[:400]
-        for group in groups[:29]
-        if str(group["id"]) != inbox_id
+        for group in non_inbox_groups[:29]
     }
     criteria[inbox_id] = "Inbox. Use when no specific group matches."
+    provider_unavailable = False
     async with httpx.AsyncClient(timeout=2.5) as client:
         for index, candidate in enumerate(payload.tasks):
             selected, confidence, alternatives = inbox_id, 0.0, []
-            if index < 6 and len(criteria) > 1 and api_key:
+            if not provider_unavailable and index < 6 and len(criteria) > 1 and api_key:
                 try:
                     response = await client.post(
                         "https://openrouter.ai/api/v1/decisions",
@@ -190,15 +244,44 @@ async def categorize(
                         for key, score in scores.items()
                         if key != selected
                     ]
+                except httpx.HTTPStatusError as exc:
+                    status = exc.response.status_code
+                    if status in {401, 402, 403, 404, 429} or status >= 500:
+                        provider_unavailable = True
+                    logger.warning(
+                        "capture_categorization_unavailable",
+                        extra={
+                            "event": "capture_categorization_unavailable",
+                            "model": model,
+                            "status_code": status,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                except httpx.HTTPError as exc:
+                    provider_unavailable = True
+                    logger.warning(
+                        "capture_categorization_unavailable",
+                        extra={
+                            "event": "capture_categorization_unavailable",
+                            "model": model,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
                 except (
-                    httpx.HTTPError,
                     ValueError,
                     KeyError,
                     IndexError,
                     TypeError,
                     AttributeError,
-                ):
-                    logger.warning("capture_categorization_unavailable")
+                ) as exc:
+                    logger.warning(
+                        "capture_categorization_unavailable",
+                        extra={
+                            "event": "capture_categorization_unavailable",
+                            "model": model,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
             candidate.group_id = selected
             candidate.group_name = None
             candidate.top_confidence = confidence

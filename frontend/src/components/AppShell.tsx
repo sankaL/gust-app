@@ -43,10 +43,10 @@ export function AppShell() {
 function SignedInShell({ controller, session }: { controller: ReturnType<typeof useAppShellController>; session: SessionStatus }) {
   const { pathname } = useLocation()
   const sheets = useShellSheets()
-  useAppleTaskNavigation()
+  const { openSheet } = sheets
+  useAppleTaskNavigation(openSheet)
   const capture = useCaptureController({ isActive: sheets.activeSheet === 'capture' || sheets.activeSheet === 'review' })
   const pendingReviewCount = capture.queries.pendingTasks.length
-  const { openSheet } = sheets
   useEffect(() => {
     if (iosBuild && capture.native.isRecording && sheets.activeSheet !== 'capture') {
       openSheet('capture')
@@ -109,14 +109,16 @@ function SignedInShell({ controller, session }: { controller: ReturnType<typeof 
   )
 }
 
-function useAppleTaskNavigation() {
+function useAppleTaskNavigation(openSheet: ReturnType<typeof useShellSheets>['openSheet']) {
   const navigate = useNavigate()
   const { notifyError } = useNotifications()
   useEffect(() => {
     if (!iosBuild) return
     let active = true
-    const open = () => void gustNative.takePushTask().then(({ taskId }) => {
-      if (active && taskId) void navigate(`/tasks?group=all&task=${encodeURIComponent(taskId)}`)
+    const open = () => void gustNative.takePushTask().then(({ taskId, openReview }) => {
+      if (!active) return
+      if (taskId) void navigate(`/tasks?group=all&task=${encodeURIComponent(taskId)}`)
+      else if (openReview) openSheet('review')
     }).catch(() => { if (active) notifyError('Gust could not open the reminder.') })
     const subscription = gustNative.addListener('pushChanged', open)
     void subscription.catch(() => { if (active) notifyError('Gust could not listen for reminder taps.') })
@@ -125,5 +127,5 @@ function useAppleTaskNavigation() {
       active = false
       void subscription.then((handle) => handle.remove()).catch(() => undefined)
     }
-  }, [navigate, notifyError])
+  }, [navigate, notifyError, openSheet])
 }

@@ -53,7 +53,7 @@ export function ScreenHeader({ eyebrow, title, actions, showBell = true }: { eye
   return (
     <header className="flex items-center justify-between gap-3 pb-5 pt-4">
       <div className="flex min-w-0 flex-col justify-center animate-rise-in">
-        <p className="font-body text-[0.75rem] font-medium leading-[1rem] tracking-[0.01em] text-on-surface-variant dark:text-[0.72rem] dark:uppercase dark:tracking-[0.14em]">{eyebrow}</p>
+        <p className="truncate font-body text-[0.75rem] font-medium leading-[1rem] tracking-[0.01em] text-on-surface-variant dark:text-[0.72rem] dark:uppercase dark:tracking-[0.14em]">{eyebrow}</p>
         <h1 className="mt-0.5 truncate font-display text-[1.4rem] font-bold leading-[1.625rem] tracking-[-0.02em] text-on-surface">{title}</h1>
       </div>
       <div className="flex shrink-0 items-center gap-2">

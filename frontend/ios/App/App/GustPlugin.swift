@@ -9,7 +9,8 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
     let jsName = "GustNative"
     let pluginMethods = [
         "request", "record", "stop", "interrupt", "recordingState", "drafts", "useDraft",
-        "takePushTask", "saveText", "upload", "discard", "play", "shareDraft", "unlock", "openSettings", "enablePush", "pushState"
+        "takePushTask", "saveText", "upload", "discard", "play", "shareDraft", "unlock",
+        "openSettings", "enablePush", "pushState", "haptic"
     ].compactMap { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
 
     private let transport = GustTransport()
@@ -62,7 +63,11 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
 
     deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
-        polling?.invalidate()
+        let timer = polling
+        if let timer {
+            if Thread.isMainThread { timer.invalidate() }
+            else { DispatchQueue.main.async { timer.invalidate() } }
+        }
         authPending?.cancel()
         recorderPending?.cancel()
     }
@@ -128,18 +133,24 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             guard let path = call.getString("path"), let method = call.getString("method"),
                   path != "/captures/voice" else { throw GustNativeError.invalidRequest }
             if isAuthMutation {
-                try self.recorder.interrupt()
+                self.polling?.invalidate()
+                try? self.recorder.interrupt()
                 self.recorder.stopPlayback()
                 self.authorizedOwner = nil
+                GustPush.task = nil
+                GustPush.openReview = false
             }
             let response = try await self.transport.send(path: path, method: method, json: call.getString("body"))
             if path.hasPrefix("/auth/session"), (200..<300).contains(response.status) {
                 self.authorizedOwner = self.transport.owner
             }
             if self.transport.owner != self.authorizedOwner {
+                self.polling?.invalidate()
                 self.recorder.stopPlayback()
-                try self.recorder.interrupt()
+                try? self.recorder.interrupt()
                 self.authorizedOwner = nil
+                GustPush.task = nil
+                GustPush.openReview = false
             }
             return self.payload(response)
         }
@@ -178,7 +189,10 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
                 }
             }
             guard granted else { return ["recording": false, "denied": true] }
-            _ = try self.recorder.start(owner: owner, timezone: call.getString("timezone") ?? TimeZone.current.identifier) {
+            let currentOwner = try self.owner()
+            guard currentOwner == owner else { throw GustNativeError.signInRequired }
+            if self.recorder.active != nil { return ["recording": true] }
+            _ = try self.recorder.start(owner: currentOwner, timezone: call.getString("timezone") ?? TimeZone.current.identifier) {
                 [weak self] in
                 self?.scheduleInterrupt()
             }
@@ -254,8 +268,11 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
     @objc func drafts(_ call: CAPPluginCall) {
         respond(call) {
             let owner = try self.owner()
-            let drafts = try self.recorder.list(owner: owner)
-            let bytes = try self.recorder.storageBytes(owner: owner)
+            let recorder = self.recorder
+            let activeId = self.recorder.active?.id
+            let (drafts, bytes) = try await Task.detached(priority: .userInitiated) {
+                (try recorder.list(owner: owner, excludingActiveId: activeId), try recorder.storageBytes(owner: owner))
+            }.value
             return ["drafts": drafts.map(self.describe), "storageBytes": bytes]
         }
     }
@@ -291,7 +308,7 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
     }
 
     @objc func shareDraft(_ call: CAPPluginCall) {
-        respond(call) {
+        respond(call, lane: .recorder) {
             let owner = try self.owner()
             let id = try self.draftId(call)
             guard self.recorder.active?.id != id else { throw GustNativeError.recording }
@@ -355,8 +372,11 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
                 ]
                 let json = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
                 let response = try await self.transport.send(path: "/captures/text", method: "POST", json: json)
-                return try self.confirmUpload(response, owner: owner, id: id)
+                return try await self.confirmUpload(response, owner: owner, id: id, isVoice: false)
             }
+            let transferKey = "\(owner.uuidString):\(id.uuidString)"
+            try await GustBackgroundUpload.shared.reserve(key: transferKey)
+            defer { GustBackgroundUpload.shared.release(key: transferKey) }
             self.recorder.cleanupStaleUploads(owner: owner, id: id)
             let source = try self.recorder.recording(owner: owner, id: id)
             let boundary = UUID().uuidString
@@ -377,24 +397,76 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             try await Task.detached(priority: .userInitiated) {
                 try Self.writeMultipartForm(source: source, destination: form, boundary: boundary, fields: fields)
             }.value
+            GustBackgroundUpload.shared.beginPostWork()
+            defer { GustBackgroundUpload.shared.endPostWork() }
             let result = try await self.transport.send(
                 path: "/captures/voice", method: "POST", file: form,
                 contentType: "multipart/form-data; boundary=\(boundary)",
-                transferKey: "\(owner.uuidString):\(id.uuidString)"
+                transferKey: transferKey
             )
-            return try self.confirmUpload(result, owner: owner, id: id)
+            return try await self.confirmUpload(result, owner: owner, id: id, isVoice: true)
         }
     }
 
-    private func confirmUpload(_ result: GustResponse, owner: UUID, id: UUID) throws -> JSObject {
+    @MainActor
+    private func confirmUpload(_ result: GustResponse, owner: UUID, id: UUID, isVoice: Bool) async throws -> JSObject {
         if (200..<300).contains(result.status),
            let payload = try JSONSerialization.jsonObject(with: Data(result.body.utf8)) as? [String: Any],
            let capture = payload["capture_id"] as? String,
            let status = payload["status"] as? String,
            ["ready_for_review", "completed", "submitted"].contains(status) {
             try recorder.confirm(owner: owner, id: id, capture: capture)
+            if status == "ready_for_review" {
+                await notifyCaptureReadyIfBackgrounded(captureId: capture, isVoice: isVoice)
+            }
         }
         return payload(result)
+    }
+
+    @MainActor
+    private func notifyCaptureReadyIfBackgrounded(captureId: String, isVoice: Bool) async {
+        guard UIApplication.shared.applicationState == .background else { return }
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard UIApplication.shared.applicationState == .background,
+              settings.authorizationStatus == .authorized ||
+              settings.authorizationStatus == .provisional else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Gust"
+        content.body = isVoice ? "Your recording is ready to review." : "Your capture is ready to review."
+        content.sound = .default
+        content.userInfo = ["capture_id": captureId]
+        let request = UNNotificationRequest(
+            identifier: "gust-capture-\(captureId)",
+            content: content,
+            trigger: nil
+        )
+        try? await center.add(request)
+    }
+
+    @objc func haptic(_ call: CAPPluginCall) {
+        let style = call.getString("style") ?? "light"
+        DispatchQueue.main.async {
+            switch style {
+            case "success":
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.success)
+            case "error":
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.error)
+            case "warning":
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.warning)
+            default:
+                let generator = UIImpactFeedbackGenerator(style: .light)
+                generator.prepare()
+                generator.impactOccurred()
+            }
+            call.resolve([:])
+        }
     }
 
     @objc func openSettings(_ call: CAPPluginCall) {
@@ -417,8 +489,13 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
         respond(call) {
             _ = try self.owner()
             let task = GustPush.task
+            let openReview = GustPush.openReview
             GustPush.task = nil
-            return task.map { ["taskId": $0] } ?? [:]
+            GustPush.openReview = false
+            var response: JSObject = [:]
+            if let task { response["taskId"] = task }
+            if openReview { response["openReview"] = true }
+            return response
         }
     }
 
@@ -442,5 +519,6 @@ enum GustPush {
     nonisolated static let changed = Notification.Name("gustPushChanged")
     static var token: String?
     static var task: String?
+    static var openReview = false
     static var error: String?
 }

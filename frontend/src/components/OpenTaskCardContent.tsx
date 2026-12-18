@@ -46,11 +46,14 @@ function TaskChips({ task, todayIso, showGroup }: { task: TaskSummary; todayIso:
   const overdue = Boolean(task.due_date && task.due_date < todayIso)
   const showsTime = Boolean(task.reminder_at)
   const count = task.subtask_count ?? 0
+  const hasDueChip = Boolean(!overdue && showsTime && task.due_date && task.due_date !== todayIso)
+  const hasAny = showGroup || Boolean(overdue && task.due_date) || hasDueChip || Boolean(task.recurrence_frequency) || count > 0 || task.needs_review
+  if (!hasAny) return null
   return (
     <div className="mt-3 flex flex-wrap items-center gap-1.5">
       {showGroup ? <Chip tone={groupTone(task.group?.name)} icon={Folder}>{task.group?.name || 'Inbox'}</Chip> : null}
       {overdue && task.due_date ? <Chip tone="rose" icon={AlarmClock}>Overdue · {formatShortDate(task.due_date)}</Chip> : null}
-      {!overdue && showsTime && task.due_date && task.due_date !== todayIso ? <Chip icon={CalendarDays}>{formatShortDate(task.due_date)}</Chip> : null}
+      {hasDueChip && task.due_date ? <Chip icon={CalendarDays}>{formatShortDate(task.due_date)}</Chip> : null}
       {task.recurrence_frequency ? <Chip icon={Repeat2} title={`Recurring: ${task.recurrence_frequency}`}>{formatRecurrence(task.recurrence_frequency)}</Chip> : null}
       {count > 0 ? <Chip tone="blue" icon={ListChecks} title={`${count} ${count === 1 ? 'subtask' : 'subtasks'}`}>{count}</Chip> : null}
       {task.needs_review ? <Chip tone="amber" icon={AlertTriangle}>Needs Review</Chip> : null}
@@ -65,12 +68,12 @@ export function OpenTaskCardContent({ task, todayIso, isBusy, isCompleting, show
       <div className="min-w-0 flex-1 pb-0.5">
         <div className="flex items-start gap-2">
           <h3
-            className={`min-w-0 flex-1 font-display text-[0.94rem] font-medium leading-[1.35rem] tracking-[-0.01em] transition-colors duration-300 ${isCompleting ? 'text-on-surface-variant line-through decoration-2' : 'text-on-surface'}`}
+            className={`min-w-0 flex-1 break-words font-display text-[0.94rem] font-medium leading-[1.35rem] tracking-[-0.01em] transition-colors duration-300 ${isCompleting ? 'text-on-surface-variant line-through decoration-2' : 'text-on-surface'}`}
             title={task.title}
           >
             {task.title}
           </h3>
-          <div className="-mt-1 flex shrink-0 items-center gap-1.5" onPointerDown={(event) => event.stopPropagation()}>
+          <div className="-my-[0.45rem] flex shrink-0 items-center gap-1.5" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
             {onDelete ? (
               <button
                 type="button"

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import BaseModel, Field
 
+from app.core.errors import ConfigurationError
 from app.core.settings import Settings
 from app.db.repositories import DigestTaskRecord
 from app.services.extraction import ExtractionServiceError
@@ -63,7 +64,7 @@ async def summarize(settings: Settings, model: str, sections: list[Section]) -> 
                     for index, (label, task) in enumerate(entries)
                 ]
             ),
-            max_tokens=120,
+            max_tokens=300,
             timeout=12,
         )
         choices = Highlights.model_validate_json(response).items
@@ -72,8 +73,23 @@ async def summarize(settings: Settings, model: str, sections: list[Section]) -> 
         ):
             raise ValueError("Invalid digest references")
         return [f"{entries[index][0]} · {entries[index][1].title}" for index in choices]
-    except (httpx.HTTPError, ExtractionServiceError, ValueError, TypeError, IndexError, KeyError):
-        logger.warning("digest_summary_unavailable")
+    except (
+        ConfigurationError,
+        httpx.HTTPError,
+        ExtractionServiceError,
+        ValueError,
+        TypeError,
+        IndexError,
+        KeyError,
+    ) as exc:
+        logger.warning(
+            "digest_summary_unavailable",
+            extra={
+                "event": "digest_summary_unavailable",
+                "model": model_id,
+                "error_type": type(exc).__name__,
+            },
+        )
         return []
 
 

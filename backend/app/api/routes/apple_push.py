@@ -20,6 +20,7 @@ from app.services.apple_push import (
     ApplePush,
     ApplePushError,
     get_installation,
+    remove_installation,
     save_installation,
 )
 from app.services.task_service import TaskService
@@ -131,6 +132,11 @@ def set_apple_settings(
     return _response(settings, installation)
 
 
+def _remove_invalid_installation(settings: Settings, user_id: str, token: str) -> None:
+    with user_connection_scope(settings.database_url, user_id=user_id) as connection:
+        remove_installation(connection, user_id, token=token)
+
+
 @router.post("/test", status_code=204)
 async def test_apple_push(settings: SettingsDep, session: WriteSession) -> None:
     push = ApplePush(settings)
@@ -140,7 +146,7 @@ async def test_apple_push(settings: SettingsDep, session: WriteSession) -> None:
     if installation is None:
         raise HTTPException(409, "Register this iPhone first.")
     if count > APPLE_TEST_HOURLY_LIMIT:
-        raise RateLimitExceededError("Too many test alerts. Try again in an hour.")
+        raise RateLimitExceededError(message="Too many test alerts. Try again in an hour.")
     try:
         await push.send(
             installation=installation,
@@ -149,4 +155,8 @@ async def test_apple_push(settings: SettingsDep, session: WriteSession) -> None:
             expires_at=datetime.now(UTC) + timedelta(minutes=2),
         )
     except ApplePushError as exc:
+        if exc.invalid_token:
+            await run_blocking(
+                _remove_invalid_installation, settings, session.user.id, installation.token
+            )
         raise HTTPException(503, "The test notification could not be sent.") from exc

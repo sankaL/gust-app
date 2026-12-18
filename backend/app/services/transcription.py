@@ -32,9 +32,18 @@ _QUOTA_ERROR_MARKERS = (
     "out of credits",
     "not enough credits",
     "remaining credits",
+    "credits remaining",
     "billing",
     "payment required",
     "quota",
+)
+_QUOTA_ERROR_CODES = frozenset(
+    {
+        "quota_exceeded",
+        "insufficient_credits",
+        "payment_required",
+        "character_limit_exceeded",
+    }
 )
 # OpenRouter infers the audio format from the upload's extension. Browser recorders on iOS emit
 # audio-only MP4, which is the m4a container, so name it that way.
@@ -89,8 +98,10 @@ class OpenRouterTranscriptionService:
         self._client = client
         self._transport = transport
 
-    def ensure_configured(self) -> None:
-        if not self.settings.openrouter_api_key or not self.settings.transcription_model:
+    def ensure_configured(self, *, model: str | None = None) -> None:
+        api_key = (self.settings.openrouter_api_key or "").strip()
+        resolved_model = (model if model is not None else self.settings.transcription_model).strip()
+        if not api_key or not resolved_model:
             raise ConfigurationError(
                 "Voice transcription is not configured. Please contact the administrator."
             )
@@ -101,19 +112,24 @@ class OpenRouterTranscriptionService:
         audio_bytes: bytes,
         filename: str,
         content_type: str,
+        model: str | None = None,
     ) -> TranscriptionResult:
-        self.ensure_configured()
+        self.ensure_configured(model=model)
         started_at = perf_counter()
 
         try:
             if self._client is not None:
-                response = await self._post(self._client, audio_bytes, filename, content_type)
+                response = await self._post(
+                    self._client, audio_bytes, filename, content_type, model=model
+                )
             else:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(self.settings.transcription_timeout_seconds),
                     transport=self._transport,
                 ) as client:
-                    response = await self._post(client, audio_bytes, filename, content_type)
+                    response = await self._post(
+                        client, audio_bytes, filename, content_type, model=model
+                    )
         except httpx.TimeoutException as exc:
             raise TranscriptionServiceError(
                 "Transcription provider request timed out.",
@@ -150,11 +166,15 @@ class OpenRouterTranscriptionService:
         audio_bytes: bytes,
         filename: str,
         content_type: str,
+        *,
+        model: str | None = None,
     ) -> httpx.Response:
+        api_key = (self.settings.openrouter_api_key or "").strip()
+        resolved_model = (model if model is not None else self.settings.transcription_model).strip()
         return await client.post(
             self.settings.openrouter_transcription_url,
-            headers={"Authorization": f"Bearer {self.settings.openrouter_api_key}"},
-            data={"model": self.settings.transcription_model},
+            headers={"Authorization": f"Bearer {api_key}"},
+            data={"model": resolved_model},
             files={"file": (_upload_filename(filename), audio_bytes, content_type)},
             timeout=self.settings.transcription_timeout_seconds,
         )
@@ -188,7 +208,7 @@ class OpenRouterTranscriptionService:
         lowered = message.lower()
         is_quota = (
             status_code == 402
-            or (error_code or "").lower() == "quota_exceeded"
+            or (error_code or "").lower() in _QUOTA_ERROR_CODES
             or any(marker in lowered for marker in _QUOTA_ERROR_MARKERS)
         )
 
@@ -288,7 +308,8 @@ class ElevenLabsTranscriptionService(OpenRouterTranscriptionService):
 
     provider_name = "elevenlabs"
 
-    def ensure_configured(self) -> None:
+    def ensure_configured(self, *, model: str | None = None) -> None:
+        del model
         if (
             not self.settings.elevenlabs_api_key
             or not self.settings.elevenlabs_api_key.get_secret_value().strip()
@@ -296,8 +317,15 @@ class ElevenLabsTranscriptionService(OpenRouterTranscriptionService):
             raise InvalidConfigurationError("ElevenLabs transcription is unavailable.")
 
     async def _post(
-        self, client: httpx.AsyncClient, audio_bytes: bytes, filename: str, content_type: str
+        self,
+        client: httpx.AsyncClient,
+        audio_bytes: bytes,
+        filename: str,
+        content_type: str,
+        *,
+        model: str | None = None,
     ) -> httpx.Response:
+        del model
         key = self.settings.elevenlabs_api_key
         raw = key.get_secret_value().strip() if key is not None else ""
         if not raw:

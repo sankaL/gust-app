@@ -37,17 +37,24 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         }
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         [.banner, .list, .sound]
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                didReceive response: UNNotificationResponse) async {
-        if let value = response.notification.request.content.userInfo["task_id"] as? String,
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        let userInfo = response.notification.request.content.userInfo
+        if let value = userInfo["task_id"] as? String,
            UUID(uuidString: value) != nil {
             await MainActor.run {
                 GustPush.task = value
+                NotificationCenter.default.post(name: GustPush.changed, object: nil)
+            }
+        } else if let captureId = userInfo["capture_id"] as? String,
+                  UUID(uuidString: captureId) != nil {
+            await MainActor.run {
+                GustPush.openReview = true
                 NotificationCenter.default.post(name: GustPush.changed, object: nil)
             }
         }

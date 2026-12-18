@@ -74,6 +74,7 @@ from app.services.extraction_models import (
 )
 from app.services.model_preferences import (
     ModelSelection,
+    default_selection,
     load_selection,
     load_selection_in_connection,
     options,
@@ -95,6 +96,7 @@ from app.services.task_rules import (
 from app.services.task_service import TaskService
 from app.services.transcription import (
     ElevenLabsTranscriptionService,
+    OpenRouterTranscriptionService,
     TranscriptionResult,
     TranscriptionServiceError,
 )
@@ -477,16 +479,26 @@ class CaptureService:
         ):
             return stored
         current = load_selection(self.settings, user_id)
+        defaults = default_selection(self.settings)
+
+        def _pick(job: str, stored_val: str, current_val: str, default_val: str) -> str:
+            if stored_val in available[job]:
+                return stored_val
+            if current_val in available[job]:
+                return current_val
+            return default_val
+
         return ModelSelection(
-            dictation=stored.dictation
-            if stored.dictation in available["dictation"]
-            else current.dictation,
-            extraction=stored.extraction
-            if stored.extraction in available["extraction"]
-            else current.extraction,
-            categorization=stored.categorization
-            if stored.categorization in available["categorization"]
-            else current.categorization,
+            dictation=_pick("dictation", stored.dictation, current.dictation, defaults.dictation),
+            extraction=_pick(
+                "extraction", stored.extraction, current.extraction, defaults.extraction
+            ),
+            categorization=_pick(
+                "categorization",
+                stored.categorization,
+                current.categorization,
+                defaults.categorization,
+            ),
             email_summary=stored.email_summary,
         )
 
@@ -543,12 +555,25 @@ class CaptureService:
             recorded_timezone=timezone,
         )
         if extracted is None or isinstance(extracted, Exception):
-            logger.warning("ios_capture_extraction_failed", extra={"capture_id": capture.id})
+            error_code = (
+                getattr(extracted, "code", None)
+                or getattr(extracted, "failure_reason", None)
+                or "extraction_failed"
+            )
+            logger.warning(
+                "ios_capture_extraction_failed",
+                extra={
+                    "event": "ios_capture_extraction_failed",
+                    "capture_id": capture.id,
+                    "error_code": str(error_code),
+                    "error_type": type(extracted).__name__ if extracted is not None else "None",
+                },
+            )
             await self._mark_capture_failure(
                 user_id=user_id,
                 capture_id=capture.id,
                 status="extraction_failed",
-                error_code="extraction_failed",
+                error_code=str(error_code),
             )
             return ReviewCaptureResult(capture.id, "extraction_failed", transcript, [])
         decision_model = DECISION_MODELS.get(selection.categorization)
@@ -571,6 +596,18 @@ class CaptureService:
         await self._finish_ios_capture(capture)
         return ReviewCaptureResult(capture.id, "ready_for_review", transcript, staged)
 
+    async def _transcribe_openrouter_scribe(self, audio: bytes) -> TranscriptionResult:
+        if isinstance(self.transcription_service, OpenRouterTranscriptionService):
+            return await self.transcription_service.transcribe(
+                audio_bytes=audio,
+                filename="capture.m4a",
+                content_type="audio/mp4",
+                model="elevenlabs/scribe-v2",
+            )
+        return await self.transcription_service.transcribe(
+            audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
+        )
+
     async def _transcribe_ios_audio(
         self,
         *,
@@ -581,9 +618,7 @@ class CaptureService:
         audio: bytes,
     ) -> TranscriptionResult:
         if selection.dictation != "elevenlabs":
-            return await self.transcription_service.transcribe(
-                audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
-            )
+            return await self._transcribe_openrouter_scribe(audio)
         elevenlabs = ElevenLabsTranscriptionService(self.settings)
         try:
             return await elevenlabs.transcribe(
@@ -602,9 +637,7 @@ class CaptureService:
                         "user_id": user_id,
                     },
                 )
-                return await self.transcription_service.transcribe(
-                    audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
-                )
+                return await self._transcribe_openrouter_scribe(audio)
             raise
 
     def _extraction_capture_service(self, selection: ModelSelection) -> CaptureService:

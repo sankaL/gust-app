@@ -12,6 +12,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     }
 
     private nonisolated var files: FileManager { FileManager.default }
+    nonisolated override init() { super.init() }
     private var engine: AVAudioEngine?
     private let writer = NSLock()
     private var segment: AVAudioFile?
@@ -21,6 +22,8 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     private var rate: Double = 1
     private var level: Float = 0
     private var failure = false
+    private var isWriting = false
+    private var recordingGeneration: UInt64 = 0
     private var limitSignaled = false
     private var onLimitReached: (@Sendable () -> Void)?
     private(set) var active: Draft?
@@ -73,16 +76,27 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
             throw GustNativeError.recording
         }
 
-        let draft = Draft(id: UUID(), recordedAt: Date(), timezone: timezone, state: "recording")
-        let folder = try directory(owner, draft.id)
-        try files.createDirectory(at: folder, withIntermediateDirectories: true,
-                                  attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
-        try write(draft, at: folder)
+        let draft: Draft
+        let folder: URL
+        do {
+            draft = Draft(id: UUID(), recordedAt: Date(), timezone: timezone, state: "recording")
+            folder = try directory(owner, draft.id)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true,
+                                      attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            try write(draft, at: folder)
+        } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw error
+        }
 
         engine = freshEngine
         active = draft
         activeFolder = folder
-        writer.withLock {
+        let generation: UInt64 = writer.withLock {
+            recordingGeneration &+= 1
+            isWriting = true
+            segment = nil
+            pending = nil
             samples = 0
             rate = format.sampleRate
             segmentFrames = 0
@@ -90,9 +104,10 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
             failure = false
             limitSignaled = false
             self.onLimitReached = onLimitReached
+            return recordingGeneration
         }
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
-            self?.append(buffer, format: format, folder: folder)
+            self?.append(buffer, format: format, folder: folder, generation: generation)
         }
         do {
             try freshEngine.start()
@@ -107,10 +122,10 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         return draft
     }
 
-    private func append(_ buffer: AVAudioPCMBuffer, format: AVAudioFormat, folder: URL) {
+    private func append(_ buffer: AVAudioPCMBuffer, format: AVAudioFormat, folder: URL, generation: UInt64) {
         let notifyLimit: (@Sendable () -> Void)? = writer.withLock {
             let maxSamples = Int64(format.sampleRate * 600)
-            guard !failure, samples < maxSamples else { return nil }
+            guard isWriting, recordingGeneration == generation, !failure, samples < maxSamples else { return nil }
             do {
                 if segment == nil {
                     let url = folder.appendingPathComponent(String(format: "%012lld.open.caf", samples))
@@ -160,12 +175,14 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
 
     private func checkpoint() throws {
         segment = nil
+        defer {
+            pending = nil
+            segmentFrames = 0
+        }
         if let url = pending, segmentFrames > 0 {
             let name = url.lastPathComponent.replacingOccurrences(of: ".open.caf", with: ".caf")
             try files.moveItem(at: url, to: url.deletingLastPathComponent().appendingPathComponent(name))
         }
-        pending = nil
-        segmentFrames = 0
     }
 
     private func stopEngine() throws {
@@ -178,19 +195,22 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         active = nil
         activeFolder = nil
 
+        defer {
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            } catch let error as NSError where error.domain == NSOSStatusErrorDomain &&
+                error.code == Int(AVAudioSession.ErrorCode.isBusy.rawValue) {
+                // Expected during an incoming phone-call interruption.
+            } catch {
+                // Session deactivation failure should not discard already-checkpointed audio.
+            }
+        }
         let failed = try writer.withLock {
+            isWriting = false
             onLimitReached = nil
             level = 0
             try checkpoint()
             return failure
-        }
-        do {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        } catch let error as NSError where error.domain == NSOSStatusErrorDomain &&
-            error.code == Int(AVAudioSession.ErrorCode.isBusy.rawValue) {
-            // Expected during an incoming phone-call interruption.
-        } catch {
-            // Session deactivation failure should not discard already-checkpointed audio.
         }
         if failed { throw GustNativeError.storage }
     }
@@ -231,6 +251,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         let folder = try directory(owner, draft.id)
         guard folder == activeFolder else { throw GustNativeError.signInRequired }
         try interrupt()
+        guard hasRecoverableAudio(at: folder) else { throw GustNativeError.recording }
         return draft.id
     }
 
@@ -243,7 +264,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         return writer.withLock { failure || samples >= Int64(rate * 600) }
     }
 
-    func storageBytes(owner: UUID) throws -> Int {
+    nonisolated func storageBytes(owner: UUID) throws -> Int {
         let folder = try directory(owner)
         guard files.fileExists(atPath: folder.path),
               let enumerator = files.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
@@ -256,11 +277,11 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         return total
     }
 
-    func list(owner: UUID) throws -> [Draft] {
+    nonisolated func list(owner: UUID, excludingActiveId: UUID? = nil) throws -> [Draft] {
         let folder = try directory(owner)
         guard files.fileExists(atPath: folder.path) else { return [] }
         return try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).compactMap { url in
-            guard let id = UUID(uuidString: url.lastPathComponent), id != active?.id else { return nil }
+            guard let id = UUID(uuidString: url.lastPathComponent), id != excludingActiveId else { return nil }
             guard let draft = try? load(owner: owner, id: id) else { return nil }
             var normalized = draft
             if normalized.state == "recording" { normalized.state = "interrupted" }
@@ -294,11 +315,21 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         let first = try AVAudioFile(forReading: firstURL)
         let format = first.processingFormat
         let final = folder.appendingPathComponent("capture.m4a")
-        let candidate = folder.appendingPathComponent("finalizing.m4a")
+        let candidate = folder.appendingPathComponent("finalizing-\(UUID().uuidString).m4a")
+        defer { try? files.removeItem(at: candidate) }
         try encode(parts, at: candidate, format: format)
         let probe = try AVAudioFile(forReading: candidate)
         let length = try candidate.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard probe.length > 0, length > 0, length <= 10 * 1024 * 1024 else {
+        guard probe.length > 0, length > 0 else {
+            throw GustNativeError.recording
+        }
+        if length > 10 * 1024 * 1024 {
+            let exportFallback = folder.appendingPathComponent("finalizing.m4a")
+            if files.fileExists(atPath: exportFallback.path) {
+                _ = try? files.replaceItemAt(exportFallback, withItemAt: candidate)
+            } else {
+                try? files.moveItem(at: candidate, to: exportFallback)
+            }
             throw GustNativeError.recording
         }
         if files.fileExists(atPath: final.path) {
@@ -348,7 +379,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         return try directory(owner, id).appendingPathComponent("capture.m4a")
     }
 
-    func cleanupStaleUploads(owner: UUID, id: UUID) {
+    nonisolated func cleanupStaleUploads(owner: UUID, id: UUID) {
         guard let folder = try? directory(owner, id),
               let items = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
         for item in items where item.lastPathComponent.hasPrefix("upload-") && item.pathExtension == "form" {
@@ -373,7 +404,7 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         }
     }
 
-    func confirm(owner: UUID, id: UUID, capture: String) throws {
+    nonisolated func confirm(owner: UUID, id: UUID, capture: String) throws {
         guard UUID(uuidString: capture) != nil else { throw GustNativeError.invalidRequest }
         var draft = try load(owner: owner, id: id)
         draft.state = "review"
@@ -392,7 +423,13 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .default)
         try session.setActive(true)
-        let nextPlayer = try AVAudioPlayer(contentsOf: recording(owner: owner, id: id))
+        let nextPlayer: AVAudioPlayer
+        do {
+            nextPlayer = try AVAudioPlayer(contentsOf: recording(owner: owner, id: id))
+        } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw error
+        }
         nextPlayer.delegate = self
         player = nextPlayer
         playerOwner = owner
@@ -404,6 +441,12 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        guard player === self.player else { return }
+        stopPlayback()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        guard player === self.player else { return }
         stopPlayback()
     }
 

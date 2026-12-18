@@ -30,9 +30,10 @@ export const gustNative = registerPlugin<{
   unlock(options: { localPort?: number }): Promise<unknown>
   openSettings(): Promise<void>
   enablePush(): Promise<{ allowed: boolean }>
-  takePushTask(): Promise<{ taskId?: string }>
+  takePushTask(): Promise<{ taskId?: string; openReview?: boolean }>
   pushState(): Promise<PushState>
-  addListener(event: 'interrupted' | 'level' | 'pushChanged', listener: (event: { level?: number; seconds?: number }) => void): Promise<PluginListenerHandle>
+  haptic(options: { style: 'success' | 'error' | 'warning' | 'light' }): Promise<void>
+  addListener(event: 'interrupted' | 'level' | 'pushChanged', listener: (event: { level?: number; seconds?: number; saveError?: boolean }) => void): Promise<PluginListenerHandle>
 }>('GustNative')
 
 export function nativeLocalPort() {

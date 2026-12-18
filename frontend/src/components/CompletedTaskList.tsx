@@ -53,7 +53,7 @@ function CompletedTaskCard({
               type="button"
               onClick={(event) => { event.stopPropagation(); onRestore() }}
               disabled={isBusy}
-              className="-my-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-on-surface-variant outline-none ring-1 ring-inset ring-outline/60 transition-all duration-200 hover:bg-chip-amber hover:text-chip-amber-ink hover:ring-transparent focus-visible:ring-2 focus-visible:ring-primary/60 active:scale-90 disabled:opacity-50"
+              className="-my-[0.45rem] flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-on-surface-variant outline-none ring-1 ring-inset ring-outline/60 transition-all duration-200 hover:bg-chip-amber hover:text-chip-amber-ink hover:ring-transparent focus-visible:ring-2 focus-visible:ring-primary/60 active:scale-90 disabled:opacity-50"
               aria-label={`Restore ${task.title}`}
               title="Restore"
             >

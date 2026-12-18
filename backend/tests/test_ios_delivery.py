@@ -483,3 +483,94 @@ async def test_elevenlabs_uses_scribe_v3_and_falls_back_to_openrouter_on_quota(
     assert fallback.called is True
     assert result.transcript_text == "Fallback transcript"
     assert result.provider == "openrouter"
+
+    # Clamps unavailable stored dictation back to openrouter_scribe when ELEVENLABS_API_KEY is unset
+    settings.elevenlabs_api_key = None
+    clamped = parse_stored_selection({"dictation": "elevenlabs", "extraction": "muse"}, settings)
+    assert clamped.dictation == "openrouter_scribe"
+
+    # ElevenLabs "credits remaining" wording & insufficient_credits code classify as quota_exceeded
+    el_service = ElevenLabsTranscriptionService(settings)
+    credits_err = el_service._provider_error(
+        httpx.Response(
+            401,
+            request=httpx.Request("POST", "https://api.elevenlabs.io/v1/speech-to-text"),
+            json={"detail": {"status": "insufficient_credits", "message": "0 credits remaining"}},
+        )
+    )
+    assert isinstance(credits_err, TranscriptionServiceError)
+    assert credits_err.failure_reason == "quota_exceeded"
+
+
+def test_apple_push_test_rate_limit_returns_429_and_cleans_invalid_token(
+    app: FastAPI, client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    user_id = "33333333-3333-3333-3333-333333333333"
+
+    class _FakeAuth:
+        def ensure_configured(self) -> None:
+            return None
+
+        def validate_access_token(self, access_token: str, *, allow_expired: bool = False):
+            del access_token, allow_expired
+            return AuthenticatedIdentity(
+                user_id=user_id, email="user@example.com", display_name="Gust User"
+            )
+
+        async def logout(self, refresh_token: str | None) -> None:
+            del refresh_token
+
+    app.dependency_overrides[get_auth_service] = lambda: _FakeAuth()
+    settings: Settings = app.state.settings
+    settings.gust_dev_mode = False
+    settings.apns_private_key = SecretStr(key.decode())
+    settings.apns_token_encryption_key = SecretStr(Fernet.generate_key().decode())
+    settings.apns_team_id, settings.apns_key_id = "TESTTEAMID", "TESTKEY_ID"
+
+    with connection_scope(settings.database_url) as connection:
+        upsert_user(
+            connection,
+            user_id=user_id,
+            email="user@example.com",
+            display_name="Gust User",
+            timezone="America/Toronto",
+        )
+        ensure_inbox_group(connection, user_id=user_id)
+
+    client.cookies.set(ACCESS_TOKEN_COOKIE, "ios-access-token")
+    client.cookies.set(CSRF_COOKIE, "ios-csrf-token")
+    headers = {"X-CSRF-Token": "ios-csrf-token", "Origin": "capacitor://localhost"}
+
+    assert (
+        client.put(
+            "/settings/apple-push",
+            json={"token": "b" * 64, "environment": "development", "task_alerts": True},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+
+    async def ok_send(self, **kwargs):
+        return "apns-id-ok"
+
+    monkeypatch.setattr(ApplePush, "send", ok_send)
+    for _ in range(3):
+        assert client.post("/settings/apple-push/test", headers=headers).status_code == 204
+    fourth = client.post("/settings/apple-push/test", headers=headers)
+    assert fourth.status_code == 429
+
+    # Reset counter and verify invalid_token rejection cleans up the persisted installation
+    with connection_scope(settings.database_url) as connection:
+        connection.execute(sa.text("DELETE FROM rate_limit_counters"))
+
+    async def invalid_send(self, **kwargs):
+        raise ApplePushError("apple_push_rejected", invalid_token=True, status_code=410)
+
+    monkeypatch.setattr(ApplePush, "send", invalid_send)
+    assert client.post("/settings/apple-push/test", headers=headers).status_code == 503
+    assert client.get("/settings/apple-push").json()["connected"] is False

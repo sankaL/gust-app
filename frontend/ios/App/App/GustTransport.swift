@@ -28,6 +28,7 @@ final class GustTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable
 
     private let cookieNames = ["gust_access_token", "gust_refresh_token", "gust_csrf_token"]
     private var state = Session()
+    private var sessionEpoch: UInt64 = 0
     private var origin: URL?
     private let keychain: [String: String] = [
         kSecClass as String: kSecClassGenericPassword as String,
@@ -141,6 +142,8 @@ final class GustTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable
         if method != "GET", let csrf = state.cookies["gust_csrf_token"] {
             request.setValue(csrf, forHTTPHeaderField: "X-CSRF-Token")
         }
+        let requestEpoch = sessionEpoch
+        let isAuthRequest = relative.path.hasPrefix("/auth/session")
         let result: (Data, URLResponse)
         if let file, let transferKey {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -153,7 +156,7 @@ final class GustTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable
             result = try await session.data(for: request)
         }
         guard let response = result.1 as? HTTPURLResponse else { throw GustNativeError.invalidRequest }
-        if !(300..<400).contains(response.statusCode) {
+        if !(300..<400).contains(response.statusCode), isAuthRequest || requestEpoch == sessionEpoch {
             try applyCookies(response: response, url: url, path: relative.path, data: result.0)
         }
         return GustResponse(
@@ -176,18 +179,25 @@ final class GustTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable
         }
         if response.statusCode == 401 {
             state = Session()
+            sessionEpoch &+= 1
         } else if (200..<300).contains(response.statusCode), path.hasPrefix("/auth/session") {
             let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             if path == "/auth/session/logout" || payload?["signed_in"] as? Bool == false {
                 state = Session()
+                sessionEpoch &+= 1
             } else if let user = payload?["user"] as? [String: Any],
                       let id = user["id"] as? String {
-                state.owner = UUID(uuidString: id)
+                let nextOwner = UUID(uuidString: id)
+                if state.owner != nextOwner {
+                    sessionEpoch &+= 1
+                }
+                state.owner = nextOwner
             }
         }
         if previous.cookies != state.cookies || previous.owner != state.owner {
             do { try persist() } catch {
                 state = Session()
+                sessionEpoch &+= 1
                 SecItemDelete(keychain as CFDictionary)
                 throw error
             }

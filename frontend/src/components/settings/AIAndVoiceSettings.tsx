@@ -41,6 +41,7 @@ export function AIAndVoiceSettings({ csrf }: { csrf?: string | null }) {
   const [storage, setStorage] = useState<{ count: number; bytes: number } | null>(null)
   const save = useMutation({
     mutationFn: (selection: AISelection) => saveAISettings(selection, csrf ?? ''),
+    onMutate: async () => { await queryClient.cancelQueries({ queryKey: ['ai-settings'] }) },
     onSuccess: (next) => {
       queryClient.setQueryData(['ai-settings'], next)
       notifySuccess('Model settings saved.')
@@ -61,7 +62,12 @@ export function AIAndVoiceSettings({ csrf }: { csrf?: string | null }) {
     <SettingsCard icon={Mic} title="AI & Voice">
       <p className="text-sm text-on-surface-variant">Gust saves audio on this iPhone, then sends it for transcription. Direct ElevenLabs Scribe v3 automatically falls back to OpenRouter Scribe v2 if monthly credits run out.</p>
       {query.isLoading ? <div className="skeleton-shimmer h-28 rounded-card" aria-busy="true" /> : null}
-      {query.isError ? <Button variant="secondary" size="sm" onClick={() => void query.refetch()}>Retry loading model settings</Button> : null}
+      {query.isError ? (
+        <div className="space-y-2">
+          <p className="text-sm text-on-surface-variant">Could not load AI and voice model settings.</p>
+          <Button variant="secondary" size="sm" disabled={query.isFetching} onClick={() => void query.refetch()}>Retry loading model settings</Button>
+        </div>
+      ) : null}
       {query.data ? (Object.keys(labels) as Array<keyof AISelection>).map((job) => {
         const { options, ...selection } = query.data
         const selected = selection[job]

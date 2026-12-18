@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 /// Owns file-backed uploads when UIKit suspends the app. Gust's server receipt reconciles
 /// transfers that finish while no WebView is attached.
@@ -13,8 +14,12 @@ final class GustBackgroundUpload: NSObject, URLSessionDataDelegate, @unchecked S
 
     private let lock = NSLock()
     private var pending: [Int: LiveRequest] = [:]
+    private var orphanBodies: [Int: Data] = [:]
+    private var reservedKeys: Set<String> = []
     private var earlyCancelled: Set<Int> = []
     private var wakeCompletions: [() -> Void] = []
+    private var activePostWork = 0
+    private var eventsFinished = false
     private lazy var session: URLSession = {
         #if targetEnvironment(simulator)
         let config = URLSessionConfiguration.ephemeral
@@ -33,19 +38,55 @@ final class GustBackgroundUpload: NSObject, URLSessionDataDelegate, @unchecked S
 
     @MainActor
     func resumeWake(completion: @escaping () -> Void) {
-        lock.withLock { wakeCompletions.append(completion) }
+        lock.withLock {
+            eventsFinished = false
+            wakeCompletions.append(completion)
+        }
         _ = session
     }
 
-    /// Uses one transfer per owner and capture. Retries first check the system's existing jobs.
+    func beginPostWork() {
+        lock.withLock { activePostWork += 1 }
+    }
+
+    func endPostWork() {
+        let completions: [() -> Void] = lock.withLock {
+            activePostWork = max(0, activePostWork - 1)
+            guard eventsFinished, activePostWork == 0, !wakeCompletions.isEmpty else { return [] }
+            let current = wakeCompletions
+            wakeCompletions.removeAll()
+            return current
+        }
+        if !completions.isEmpty {
+            DispatchQueue.main.async {
+                for finish in completions { finish() }
+            }
+        }
+    }
+
+    /// Synchronously reserves `key` and verifies no background upload is already running for it.
     @MainActor
-    func upload(_ request: URLRequest, file: URL, key: String) async throws -> (Data, URLResponse) {
+    func reserve(key: String) async throws {
         try Task.checkCancellation()
+        let inserted: Bool = lock.withLock { reservedKeys.insert(key).inserted }
+        guard inserted else { throw GustNativeError.transferPending }
         let tasks = await session.allTasks
         let existing = tasks.first { $0.taskDescription == key } as? URLSessionUploadTask
         if existing != nil {
+            lock.withLock { _ = reservedKeys.remove(key) }
             throw GustNativeError.transferPending
         }
+    }
+
+    @MainActor
+    func release(key: String) {
+        lock.withLock { _ = reservedKeys.remove(key) }
+    }
+
+    /// Uses one transfer per owner and capture. Caller must hold a reservation via `reserve(key:)`.
+    @MainActor
+    func upload(_ request: URLRequest, file: URL, key: String) async throws -> (Data, URLResponse) {
+        try Task.checkCancellation()
         let task = session.uploadTask(with: request, fromFile: file)
         task.taskDescription = key
         let taskId = task.taskIdentifier
@@ -80,24 +121,74 @@ final class GustBackgroundUpload: NSObject, URLSessionDataDelegate, @unchecked S
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.withLock {
-            guard let count = pending[dataTask.taskIdentifier]?.body.count else { return }
-            if count + data.count > 6 * 1024 * 1024 {
-                dataTask.cancel()
-                return
+            if let count = pending[dataTask.taskIdentifier]?.body.count {
+                if count + data.count > 6 * 1024 * 1024 {
+                    dataTask.cancel()
+                    return
+                }
+                pending[dataTask.taskIdentifier]?.body.append(data)
+            } else {
+                let current = orphanBodies[dataTask.taskIdentifier] ?? Data()
+                if current.count + data.count > 6 * 1024 * 1024 {
+                    dataTask.cancel()
+                    return
+                }
+                orphanBodies[dataTask.taskIdentifier, default: Data()].append(data)
             }
-            pending[dataTask.taskIdentifier]?.body.append(data)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let live: LiveRequest? = lock.withLock {
+        let (live, orphan): (LiveRequest?, Data?) = lock.withLock {
             earlyCancelled.remove(task.taskIdentifier)
-            return pending.removeValue(forKey: task.taskIdentifier)
+            return (
+                pending.removeValue(forKey: task.taskIdentifier),
+                orphanBodies.removeValue(forKey: task.taskIdentifier)
+            )
         }
-        guard let live else { return }
-        if let error { live.completion.resume(throwing: error) }
-        else if let response = task.response { live.completion.resume(returning: (live.body, response)) }
-        else { live.completion.resume(throwing: GustNativeError.invalidRequest) }
+        if let live {
+            if let error { live.completion.resume(throwing: error) }
+            else if let response = task.response { live.completion.resume(returning: (live.body, response)) }
+            else { live.completion.resume(throwing: GustNativeError.invalidRequest) }
+            return
+        }
+        // Cold background wake: reconcile the completed upload on disk and notify if ready.
+        guard error == nil,
+              let response = task.response as? HTTPURLResponse,
+              (200..<300).contains(response.statusCode),
+              let key = task.taskDescription,
+              let body = orphan,
+              let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let capture = payload["capture_id"] as? String,
+              let status = payload["status"] as? String,
+              ["ready_for_review", "completed", "submitted"].contains(status) else { return }
+        let parts = key.split(separator: ":")
+        guard parts.count == 2,
+              let owner = UUID(uuidString: String(parts[0])),
+              let draftId = UUID(uuidString: String(parts[1])) else { return }
+        beginPostWork()
+        Task {
+            defer { self.endPostWork() }
+            let recorder = GustRecorder()
+            try? recorder.confirm(owner: owner, id: draftId, capture: capture)
+            if status == "ready_for_review" {
+                let center = UNUserNotificationCenter.current()
+                let settings = await center.notificationSettings()
+                guard settings.authorizationStatus == .authorized ||
+                      settings.authorizationStatus == .provisional else { return }
+                let content = UNMutableNotificationContent()
+                content.title = "Gust"
+                content.body = "Your recording is ready to review."
+                content.sound = .default
+                content.userInfo = ["capture_id": capture]
+                let request = UNNotificationRequest(
+                    identifier: "gust-capture-\(capture)",
+                    content: content,
+                    trigger: nil
+                )
+                try? await center.add(request)
+            }
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -108,12 +199,16 @@ final class GustBackgroundUpload: NSObject, URLSessionDataDelegate, @unchecked S
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         let completions: [() -> Void] = lock.withLock {
+            eventsFinished = true
+            guard activePostWork == 0 else { return [] }
             let current = wakeCompletions
             wakeCompletions.removeAll()
             return current
         }
-        DispatchQueue.main.async {
-            for finish in completions { finish() }
+        if !completions.isEmpty {
+            DispatchQueue.main.async {
+                for finish in completions { finish() }
+            }
         }
     }
 }
