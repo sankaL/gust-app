@@ -8,6 +8,7 @@ Gust runs as a private iPhone-only Capacitor/Swift app (`ca.gustapp.ios`) backed
 
 | Component | Host | Domain / Schedule | Notes |
 |---|---|---|---|
+| Marketing Site (Static HTML/CSS) | **Cloudflare Pages** (`gust-frontend`) | `https://gustapp.ca`, `https://www.gustapp.ca` | Standalone static showcase page from `/marketing` with "Request access" CTA only (no login, no backend connection, `/* /index.html 200`). |
 | iOS App (Capacitor 9 + Swift) | Installed directly via Xcode (`DEVELOPMENT_TEAM=9ZM85TW35D`) | Connects to `https://api.gustapp.ca` | Native Keychain session transport (`GustTransport`), segmented on-device recording (`GustRecorder`), background uploads (`GustBackgroundUpload`), and Apple Push (APNs). |
 | Backend API (FastAPI) | **Railway** (`gust-prod` / `backend`) | `https://api.gustapp.ca` | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.json`). Runs with `sleepApplication=true` and `DB_NULL_POOL=true`. Also hosts Muse MCP at `https://api.gustapp.ca/mcp`. |
 | Combined Scheduled Worker | **Railway** (`gust-prod` / `task-reminder-cron`) | `*/5 * * * *` UTC | Connected to `sankaL/gust-app` (`/backend`, `backend/railway.task-reminder-cron.json`). Runs `/app/.venv/bin/python -m app.ops.run_reminders --mode scheduled` directly against Postgres with `COMBINED_WORKER_ENABLED=true` (handles APNs task alerts, Eastern-time daily/weekly email & APNs digests, retry payload expiry, and daily 4 AM ET retention cleanup without waking `backend`). |
@@ -15,8 +16,17 @@ Gust runs as a private iPhone-only Capacitor/Swift app (`ca.gustapp.ios`) backed
 
 Retired services (removed 2026-12-18):
 - Railway `frontend`, `digest-daily-cron`, and `digest-weekly-cron`
-- Pushover notifications, `/internal/reminders` HTTP trigger, desktop web workspace, public landing page, and PWA service worker
-- Cloudflare Pages `gust-frontend` and web-only DNS records (`gustapp.ca`, `www.gustapp.ca`) — delete manually in Cloudflare Dashboard while keeping `api.gustapp.ca` and Resend email DNS records
+- Pushover notifications, `/internal/reminders` HTTP trigger, desktop web workspace, web login/app routes, and PWA service worker
+
+---
+
+## 0. Deploying the Static Marketing Page (Cloudflare Pages)
+
+```bash
+CLOUDFLARE_ACCOUNT_ID="4c9ede46412a1d5b68301dfc9665b9d5" \
+CLOUDFLARE_API_TOKEN="<cf-pages-token>" \
+npx wrangler pages deploy marketing --project-name=gust-frontend --branch=main
+```
 
 ---
 

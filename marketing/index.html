@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#ecf1ed" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0d1411" media="(prefers-color-scheme: dark)" />
+    <meta
+      name="description"
+      content="Gust is a private, voice-first iOS task app. Speak freely once—Gust transcribes, structures tasks, assigns groups, and reminds you at the right time."
+    />
+    <title>Gust — Voice-First Task Capture for iOS</title>
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-180.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="bg-ambient" aria-hidden="true"></div>
+    <div class="bg-grid" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <a href="/" class="brand" aria-label="Gust home">
+          <span class="brand-mark">
+            <img src="/logos/gust-wind-electric.svg" alt="" width="20" height="20" />
+          </span>
+          <span class="brand-name">Gust</span>
+          <span class="brand-pill">Private iOS</span>
+        </a>
+        <a
+          class="btn btn-sm btn-primary"
+          href="mailto:sanka.lokuliyana@gmail.com?subject=Gust%20Access%20Request"
+        >
+          Request access
+        </a>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <p class="eyebrow">Voice-first task capture for iPhone</p>
+            <h1 class="headline">
+              Speak it once.<br />
+              <span class="headline-muted">Gust handles the rest.</span>
+            </h1>
+            <p class="lead">
+              Dump messy thoughts out loud the way you would tell a friend. Gust captures audio
+              directly on your iPhone, transcribes cleanly, extracts structured tasks with dates and
+              subtasks, and waits for your quick review before anything hits your list.
+            </p>
+            <div class="hero-actions">
+              <a
+                class="btn btn-lg btn-primary"
+                href="mailto:sanka.lokuliyana@gmail.com?subject=Gust%20Access%20Request"
+              >
+                Request access
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14" />
+                  <path d="m12 5 7 7-7 7" />
+                </svg>
+              </a>
+              <span class="invite-note">Invite-only personal iOS build</span>
+            </div>
+          </div>
+
+          <div class="stage" id="phone-stage">
+            <div class="floating-pill pill-top" aria-hidden="true">
+              <span class="pill-dot pill-dot-sage"></span>
+              <span>ElevenLabs Scribe · 0.6s extraction</span>
+            </div>
+
+            <div class="iphone" id="iphone-mockup" aria-label="Gust iOS app preview">
+              <div class="iphone-island" aria-hidden="true"></div>
+              <div class="iphone-screen">
+                <div class="app-header">
+                  <div>
+                    <div class="app-eyebrow">Today</div>
+                    <div class="app-date">Dec 18, Fri</div>
+                  </div>
+                  <div class="app-icons">
+                    <span class="app-lens" aria-hidden="true">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M10.268 21a2 2 0 0 0 3.464 0" />
+                        <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" />
+                      </svg>
+                    </span>
+                  </div>
+                </div>
+
+                <div class="app-cards">
+                  <article class="task-card">
+                    <div class="task-due">
+                      <span class="task-due-day">Today</span>
+                      <span class="task-due-sub">3:00 PM</span>
+                    </div>
+                    <div class="task-body">
+                      <div class="task-title">Call dentist to confirm Friday cleaning</div>
+                      <div class="task-chips">
+                        <span class="chip">Errands</span>
+                        <span class="chip chip-review">Needs Review</span>
+                      </div>
+                    </div>
+                    <span class="task-circle" aria-hidden="true"></span>
+                  </article>
+
+                  <article class="task-card">
+                    <div class="task-due">
+                      <span class="task-due-day">Mon</span>
+                      <span class="task-due-sub">DUE</span>
+                    </div>
+                    <div class="task-body">
+                      <div class="task-title">Prepare Q1 roadmap outline for team sync</div>
+                      <div class="task-chips">
+                        <span class="chip">Work</span>
+                        <span class="chip chip-sub">3 subtasks</span>
+                      </div>
+                    </div>
+                    <span class="task-circle" aria-hidden="true"></span>
+                  </article>
+                </div>
+
+                <div class="capture-sheet">
+                  <div class="sheet-handle" aria-hidden="true"></div>
+                  <div class="sheet-eyebrow">NEW CAPTURE</div>
+                  <div class="sheet-title">What’s on your mind?</div>
+                  <div class="orb-wrap" aria-hidden="true">
+                    <span class="orb-ring orb-ring-1"></span>
+                    <span class="orb-ring orb-ring-2"></span>
+                    <span class="orb-core">
+                      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                        <line x1="12" x2="12" y1="19" y2="22" />
+                      </svg>
+                    </span>
+                  </div>
+                  <div class="sheet-caption">Tap to record · Saved on iPhone first</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="floating-pill pill-bottom" aria-hidden="true">
+              <span class="pill-dot pill-dot-amber"></span>
+              <span>Apple Push · 30m before due time</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="features" aria-labelledby="features-heading">
+        <div class="container">
+          <div class="section-intro">
+            <p class="eyebrow">Built for zero-friction capture</p>
+            <h2 id="features-heading" class="section-title">Everything stays effortless—from voice to done.</h2>
+          </div>
+
+          <div class="feature-grid">
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" x2="12" y1="19" y2="22" />
+                </svg>
+              </div>
+              <h3>Native iOS voice capture</h3>
+              <p>
+                Audio checkpoints locally on your iPhone every few seconds and uploads reliably in
+                the background—even if you lock your screen or switch apps.
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+                </svg>
+              </div>
+              <h3>AI extraction with review</h3>
+              <p>
+                Extracts tasks, due dates, recurrence rules, and subtasks, routes each item into
+                your existing groups, and flags low-confidence guesses for review.
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10.268 21a2 2 0 0 0 3.464 0" />
+                  <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" />
+                </svg>
+              </div>
+              <h3>Apple Push &amp; daily briefs</h3>
+              <p>
+                Get timely iOS reminders before tasks are due, opt into morning and weekly email
+                summaries, and connect your AI assistant securely over MCP.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="cta-section" aria-labelledby="cta-heading">
+        <div class="container">
+          <div class="cta-card">
+            <p class="eyebrow">Private release</p>
+            <h2 id="cta-heading" class="cta-title">Interested in trying Gust?</h2>
+            <p class="cta-body">
+              Gust is currently an invite-only iOS app. Send a quick note if you’d like access or
+              want to learn how it’s built.
+            </p>
+            <a
+              class="btn btn-lg btn-primary"
+              href="mailto:sanka.lokuliyana@gmail.com?subject=Gust%20Access%20Request"
+            >
+              Request access
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14" />
+                <path d="m12 5 7 7-7 7" />
+              </svg>
+            </a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>Gust · Built by Sanka Lokuliyana</span>
+        <a href="mailto:sanka.lokuliyana@gmail.com?subject=Gust%20Access%20Request">
+          Request access
+        </a>
+      </div>
+    </footer>
+
+    <script>
+      (function () {
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        var stage = document.getElementById('phone-stage');
+        var phone = document.getElementById('iphone-mockup');
+        if (!stage || !phone) return;
+        var raf = 0;
+        stage.addEventListener('pointermove', function (e) {
+          if (e.pointerType !== 'mouse') return;
+          cancelAnimationFrame(raf);
+          raf = requestAnimationFrame(function () {
+            var rect = stage.getBoundingClientRect();
+            var nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+            var ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+            phone.style.transform = 'perspective(1100px) rotateY(' + (nx * 7).toFixed(2) + 'deg) rotateX(' + (-ny * 6).toFixed(2) + 'deg)';
+          });
+        });
+        stage.addEventListener('pointerleave', function () {
+          cancelAnimationFrame(raf);
+          phone.style.transform = 'perspective(1100px) rotateY(0deg) rotateX(0deg)';
+        });
+      })();
+    </script>
+  </body>
+</html>
