@@ -447,7 +447,7 @@ Required behavior:
 - record dispatch outcome as `sent`, `failed`, or `skipped_empty`
 - skip sending only when there are no dated, completed, or undated-open items to report
 - retry transient send failures without duplicate-send
-- keep the digest template branded but minimal, including the Gust logo and a link back to the web app
+- keep the digest template self-contained: no images, SVG or links, light styles inline, and dark mode as class overrides
 
 Per-item reminder rows are claimed transactionally for Pushover task delivery. `next_attempt_at` provides bounded retry scheduling; task rows retain either an exact `reminder_at` or a date-only `reminder_date`, never both.
 

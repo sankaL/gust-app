@@ -45,13 +45,12 @@ from app.db.schema import digest_dispatches
 from app.services import push_messages
 from app.services.agent_access import AgentAccessService
 from app.services.apple_push import ApplePush, ApplePushError, get_installation, remove_installation
-from app.services.digest_email import Section, render, summarize
+from app.services.digest_email import UNDATED_DIGEST_TASK_LIMIT, Section, render, summarize
 from app.services.model_preferences import load_selection
 
 logger = logging.getLogger("gust.api")
 
 DIGEST_TIMEZONE = ZoneInfo("America/New_York")
-UNDATED_DIGEST_TASK_LIMIT = 5
 DIGEST_LOGO_PATH = "/icons/icon-192.png"
 COLOR_RED = "#F54927"
 COLOR_ORANGE = "#F5B027"
@@ -518,18 +517,17 @@ class ReminderWorkerService:
         if payload is None:
             selection = await run_blocking(load_selection, self.settings, user.id)
             highlights = await summarize(self.settings, selection.email_summary, sections)
-            heading = "Daily brief" if mode == "daily" else "This week so far"
-            label = (
-                period.start_date.isoformat()
-                if mode == "daily"
-                else (f"{period.start_date.isoformat()} – {period.end_date.isoformat()} · Eastern")
-            )
-            text, markup = render(
-                heading=heading, date_label=label, sections=sections, highlights=highlights
+            subject, text, markup = render(
+                mode=mode,
+                start=period.start_date,
+                end=period.end_date,
+                today=now.astimezone(DIGEST_TIMEZONE).date(),
+                sections=sections,
+                highlights=highlights,
             )
             payload = {
                 "to_email": user.email,
-                "subject": f"Gust · {heading} · {label}",
+                "subject": subject,
                 "text_body": text,
                 "html_body": markup,
             }

@@ -37,15 +37,20 @@ def test_digest_layout_escapes_summary_and_has_no_web_dependencies():
     record = DigestTaskRecord(
         "1", "<send estimate>", date(2026, 12, 17), None, "Work", None, None, None
     )
-    text, markup = render(
-        heading="Daily brief",
-        date_label="December 17",
-        sections=[Section("Due today", [record]), Section("Overdue", [])],
-        highlights=["Due today · <send estimate>"],
+    other = DigestTaskRecord("2", "Call Sam", date(2026, 12, 17), None, "<Work>", None, None, None)
+    today = date(2026, 12, 17)
+    _, text, markup = render(
+        mode="daily",
+        start=today,
+        end=today,
+        today=today,
+        sections=[Section("Due today", [record, other]), Section("Overdue", [])],
+        highlights=[record],
     )
-    assert "<send estimate>" in text
-    assert "&lt;send estimate&gt;" in markup
-    assert "<send estimate>" not in markup
+    assert text.count("<send estimate>") == 2
+    # The hidden inbox preview, the highlight and the task row all carry the title.
+    assert markup.count("&lt;send estimate&gt;") == 3 and "&lt;Work&gt;" in markup
+    assert "<send estimate>" not in markup and "<Work>" not in markup
     assert "Overdue" not in markup and "https://" not in markup
 
 
@@ -164,8 +169,8 @@ async def test_digest_summarize_validates_indices_and_falls_back_to_empty(
         return '{"items": [0]}'
 
     monkeypatch.setattr("app.services.digest_email.complete", ok_complete)
-    assert await summarize(settings, "muse", sections) == ["Due today · Send estimate"]
-    assert await summarize(settings, "gpt_terra", sections) == ["Due today · Send estimate"]
+    assert await summarize(settings, "muse", sections) == [record]
+    assert await summarize(settings, "gpt_terra", sections) == [record]
     assert seen_summary_models == ["meta/muse-ember-1.1", "~openai/gpt-terra-latest"]
 
     async def bad_complete(*args, **kwargs):
@@ -350,13 +355,15 @@ def test_strip_json_fences_and_eastern_completed_date():
         None,
         None,
     )
-    text, _markup = render(
-        heading="This week so far",
-        date_label="2026-12-14 – 2026-12-20 · Eastern",
+    _, text, _markup = render(
+        mode="weekly",
+        start=date(2026, 12, 14),
+        end=date(2026, 12, 20),
+        today=date(2026, 12, 20),
         sections=[Section("Completed", [late_utc])],
         highlights=[],
     )
-    assert "2026-12-17" in text
+    assert "- Late evening task · Work · Thursday" in text
 
 
 @pytest.mark.asyncio
