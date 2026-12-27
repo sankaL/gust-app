@@ -163,6 +163,23 @@ class TaskService:
                 no_due_date=no_due_date,
             )
 
+        return self.build_paginated_task_list(
+            task_rows=task_rows,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            status=status,
+            user_timezone=user_timezone,
+        )
+
+    def build_paginated_task_list(
+        self,
+        *,
+        task_rows,
+        has_more: bool,
+        next_cursor: str | None,
+        status: str,
+        user_timezone: str,
+    ) -> PaginatedTaskList:
         items = [
             TaskListItem(
                 task=row.task,

@@ -675,7 +675,7 @@ html {
 }
 
 .animate-route-in {
-  animation: rise-in 380ms var(--ease-out-expo) backwards;
+  animation: rise-in 160ms var(--ease-out-expo) backwards;
 }
 
 .animate-orb-breathe {

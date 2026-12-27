@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -16,6 +18,9 @@ from app.db.repositories import delete_expired_rate_limit_counters, increment_ra
 _CAPTURE_SUBMIT_PATH = re.compile(r"^/captures/[^/]+/submit$")
 MCP_ENDPOINT_PATH = "/mcp"
 MCP_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
+# Expired rate-limit rows only need periodic sweeping; deleting on every request adds an extra
+# DB write round trip to every hot-path API call.
+_EXPIRED_CLEANUP_INTERVAL_SECONDS = 60.0
 
 
 def is_mcp_path(path: str) -> bool:
@@ -63,6 +68,8 @@ class RateLimitEvaluation:
 class RequestRateLimiter:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._cleanup_lock = threading.Lock()
+        self._last_cleanup_monotonic = 0.0
         self.auth_entry_ip = _parse_windows(settings.rate_limit_auth_entry_ip)
         self.capture_voice_user = _parse_windows(settings.rate_limit_capture_voice_user)
         self.capture_voice_ip = _parse_windows(settings.rate_limit_capture_voice_ip)
@@ -144,6 +151,87 @@ class RequestRateLimiter:
             headers=primary_state.as_headers(include_retry_after=False),
         )
 
+    async def evaluate_ip_and_user_request(
+        self,
+        *,
+        request: Request,
+        user_id: str,
+    ) -> tuple[RateLimitEvaluation | None, RateLimitEvaluation | None]:
+        """Evaluate IP and user rate-limit policies in a single DB connection/transaction.
+
+        Saves an entire TCP+TLS+Postgres handshake on NullPool deployments while preserving
+        fail-fast IP rate-limit ordering and distinct Server-Timing stages.
+        """
+        if request.method == "OPTIONS":
+            return None, None
+
+        ip_policy = self._resolve_ip_policy(request=request)
+        user_policy = self._resolve_user_policy(request=request)
+        if ip_policy is None and user_policy is None:
+            return None, None
+
+        return await run_blocking(
+            self._evaluate_combined_policies,
+            request=request,
+            ip_policy=ip_policy,
+            user_policy=user_policy,
+            user_id=user_id,
+        )
+
+    def _should_cleanup_expired(self) -> bool:
+        now_monotonic = time.monotonic()
+        with self._cleanup_lock:
+            if (
+                self._last_cleanup_monotonic != 0.0
+                and (now_monotonic - self._last_cleanup_monotonic)
+                < _EXPIRED_CLEANUP_INTERVAL_SECONDS
+            ):
+                return False
+            self._last_cleanup_monotonic = now_monotonic
+            return True
+
+    def _evaluate_combined_policies(
+        self,
+        *,
+        request: Request,
+        ip_policy: RateLimitPolicy | None,
+        user_policy: RateLimitPolicy | None,
+        user_id: str,
+    ) -> tuple[RateLimitEvaluation | None, RateLimitEvaluation | None]:
+        now = datetime.now(UTC)
+        client_ip = client_ip_for_request(request, self.settings)
+        should_cleanup = ip_policy is not None and self._should_cleanup_expired()
+
+        ip_evaluation: RateLimitEvaluation | None = None
+        user_evaluation: RateLimitEvaluation | None = None
+
+        with connection_scope(self.settings.database_url) as connection:
+            if ip_policy is not None:
+                with timed_stage("ratelimit.ip"):
+                    if should_cleanup:
+                        delete_expired_rate_limit_counters(connection, now=now, limit=500)
+                    ip_evaluation = self._evaluate_policy_on_connection(
+                        connection=connection,
+                        client_ip=client_ip,
+                        policy=ip_policy,
+                        user_id=None,
+                        now=now,
+                    )
+                if ip_evaluation is not None and ip_evaluation.exceeded:
+                    return ip_evaluation, None
+
+            if user_policy is not None:
+                with timed_stage("ratelimit.user"):
+                    user_evaluation = self._evaluate_policy_on_connection(
+                        connection=connection,
+                        client_ip=client_ip,
+                        policy=user_policy,
+                        user_id=user_id,
+                        now=now,
+                    )
+
+        return ip_evaluation, user_evaluation
+
     def _evaluate_policy(
         self,
         *,
@@ -152,41 +240,58 @@ class RequestRateLimiter:
         user_id: str | None,
         cleanup_expired: bool,
     ) -> RateLimitEvaluation | None:
-
         now = datetime.now(UTC)
         client_ip = client_ip_for_request(request, self.settings)
+        should_cleanup = cleanup_expired and self._should_cleanup_expired()
+
+        with connection_scope(self.settings.database_url) as connection:
+            if should_cleanup:
+                delete_expired_rate_limit_counters(connection, now=now, limit=500)
+            return self._evaluate_policy_on_connection(
+                connection=connection,
+                client_ip=client_ip,
+                policy=policy,
+                user_id=user_id,
+                now=now,
+            )
+
+    def _evaluate_policy_on_connection(
+        self,
+        *,
+        connection,
+        client_ip: str,
+        policy: RateLimitPolicy,
+        user_id: str | None,
+        now: datetime,
+    ) -> RateLimitEvaluation | None:
         primary_state: RateLimitState | None = None
         exceeded_state: RateLimitState | None = None
 
-        with connection_scope(self.settings.database_url) as connection:
-            if cleanup_expired:
-                delete_expired_rate_limit_counters(connection, now=now, limit=500)
+        if policy.user_windows and user_id is not None:
+            current_state = self._evaluate_subject(
+                connection=connection,
+                scope=policy.scope,
+                subject_key=f"user:{user_id}",
+                windows=policy.user_windows,
+                now=now,
+            )
+            if policy.primary_subject == "user":
+                primary_state = current_state[0]
+            if current_state[1] is not None:
+                exceeded_state = current_state[1]
 
-            if policy.user_windows and user_id is not None:
-                current_state = self._evaluate_subject(
-                    connection=connection,
-                    scope=policy.scope,
-                    subject_key=f"user:{user_id}",
-                    windows=policy.user_windows,
-                    now=now,
-                )
-                if policy.primary_subject == "user":
-                    primary_state = current_state[0]
-                if current_state[1] is not None:
-                    exceeded_state = current_state[1]
-
-            if policy.ip_windows:
-                current_state = self._evaluate_subject(
-                    connection=connection,
-                    scope=policy.scope,
-                    subject_key=f"ip:{client_ip}",
-                    windows=policy.ip_windows,
-                    now=now,
-                )
-                if primary_state is None or policy.primary_subject == "ip":
-                    primary_state = current_state[0]
-                if exceeded_state is None and current_state[1] is not None:
-                    exceeded_state = current_state[1]
+        if policy.ip_windows:
+            current_state = self._evaluate_subject(
+                connection=connection,
+                scope=policy.scope,
+                subject_key=f"ip:{client_ip}",
+                windows=policy.ip_windows,
+                now=now,
+            )
+            if primary_state is None or policy.primary_subject == "ip":
+                primary_state = current_state[0]
+            if exceeded_state is None and current_state[1] is not None:
+                exceeded_state = current_state[1]
 
         if primary_state is None:
             return None

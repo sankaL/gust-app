@@ -1,11 +1,17 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { getSessionStatus, listAllTasks, listTasks } from '../lib/api'
+import { listAllTasks, listTasks } from '../lib/api'
+import { fetchSessionStatusForQuery } from '../lib/bootstrap'
 import { TASK_SCREEN_GC_TIME_MS, TASK_SCREEN_STALE_TIME_MS } from '../lib/taskScreenCache'
 import { useSessionGroups } from './useSessionGroups'
 
 export function useOpenTaskRouteQueries(selectedGroupId: string | null, searchQuery = '') {
-  const session = useQuery({ queryKey: ['session-status'], queryFn: getSessionStatus, retry: false })
+  const queryClient = useQueryClient()
+  const session = useQuery({
+    queryKey: ['session-status'],
+    queryFn: () => fetchSessionStatusForQuery(queryClient),
+    retry: false,
+  })
   const groups = useSessionGroups(session.data)
   const effectiveGroupId = selectedGroupId ?? 'all'
   const isAllView = effectiveGroupId === 'all'
@@ -23,7 +29,12 @@ export function useOpenTaskRouteQueries(selectedGroupId: string | null, searchQu
 }
 
 export function useCompletedTaskRouteQueries(selectedGroupId: string | null) {
-  const session = useQuery({ queryKey: ['session-status'], queryFn: getSessionStatus, retry: false })
+  const queryClient = useQueryClient()
+  const session = useQuery({
+    queryKey: ['session-status'],
+    queryFn: () => fetchSessionStatusForQuery(queryClient),
+    retry: false,
+  })
   const groups = useSessionGroups(session.data)
   const isAllView = selectedGroupId === 'all'
   const resolvedGroupId = isAllView ? null : selectedGroupId ?? session.data?.inbox_group_id ?? groups.data?.[0]?.id ?? null

@@ -1,3 +1,4 @@
+import { lazy, Suspense, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowRight } from 'lucide-react'
 
@@ -9,11 +10,18 @@ import { ScreenHeader } from './AppShellView'
 import { GroupedOpenTaskList } from './GroupedOpenTaskList'
 import { PullToRefresh } from './TaskScreenRefresh'
 import { SessionGuard } from './SessionGuard'
-import { TaskDeleteDialog } from './TaskDeleteDialog'
 import { TaskGroupTabs } from './TaskGroupTabs'
-import { TaskPreviewModal } from './TaskPreviewModal'
 import { ReviewScan } from './ui/CaptureIcons'
 import { WeekStrip } from './tasks/WeekStrip'
+
+const loadTaskPreviewModal = () =>
+  import('./TaskPreviewModal').then((module) => ({ default: module.TaskPreviewModal }))
+const TaskPreviewModal = lazy(loadTaskPreviewModal)
+const TaskDeleteDialog = lazy(() =>
+  import('./TaskDeleteDialog').then((module) => ({ default: module.TaskDeleteDialog }))
+)
+
+const WEEKDAY_FORMATTER = new Intl.DateTimeFormat(undefined, { weekday: 'long' })
 
 type TasksRouteViewProps = {
   session?: SessionStatus
@@ -65,18 +73,28 @@ function TasksList(props: Pick<TasksRouteViewProps, 'session' | 'isAllView' | 't
 }
 
 function TaskOverlays(props: Pick<TasksRouteViewProps, 'session' | 'groups' | 'selectedTaskId' | 'pendingTaskIds' | 'pendingDeleteTask' | 'isDeleting' | 'onDeleteOccurrence' | 'onDeleteSeries' | 'onCloseDelete' | 'onClosePreview' | 'onPreviewComplete' | 'onPreviewDelete'>) {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadTaskPreviewModal()
+    }, 600)
+    return () => window.clearTimeout(timer)
+  }, [])
   return (
-    <>
-      <TaskDeleteDialog isOpen={props.pendingDeleteTask !== null} taskTitle={props.pendingDeleteTask?.title ?? ''} isRecurring={Boolean(props.pendingDeleteTask?.series_id || props.pendingDeleteTask?.recurrence_frequency)} isDeleting={props.isDeleting} onDeleteOccurrence={props.onDeleteOccurrence} onDeleteSeries={props.onDeleteSeries} onClose={props.onCloseDelete} />
-      <TaskPreviewModal taskId={props.selectedTaskId} isOpen={Boolean(props.selectedTaskId)} onClose={props.onClosePreview} onComplete={props.onPreviewComplete} onRequestDelete={props.onPreviewDelete} busyTaskIds={props.pendingTaskIds} session={props.session} groups={props.groups} />
-    </>
+    <Suspense fallback={null}>
+      {props.pendingDeleteTask !== null ? (
+        <TaskDeleteDialog isOpen={true} taskTitle={props.pendingDeleteTask.title} isRecurring={Boolean(props.pendingDeleteTask.series_id || props.pendingDeleteTask.recurrence_frequency)} isDeleting={props.isDeleting} onDeleteOccurrence={props.onDeleteOccurrence} onDeleteSeries={props.onDeleteSeries} onClose={props.onCloseDelete} />
+      ) : null}
+      {props.selectedTaskId ? (
+        <TaskPreviewModal taskId={props.selectedTaskId} isOpen={true} onClose={props.onClosePreview} onComplete={props.onPreviewComplete} onRequestDelete={props.onPreviewDelete} busyTaskIds={props.pendingTaskIds} session={props.session} groups={props.groups} />
+      ) : null}
+    </Suspense>
   )
 }
 
 function dayEyebrow(selectedDay: string, todayIso: string) {
   const relative = formatRelativeDay(selectedDay, todayIso)
   if (['Today', 'Tomorrow', 'Yesterday'].includes(relative)) return relative
-  return new Intl.DateTimeFormat(undefined, { weekday: 'long' }).format(new Date(`${selectedDay}T12:00:00`))
+  return WEEKDAY_FORMATTER.format(new Date(`${selectedDay}T12:00:00`))
 }
 
 export function ReviewBanner() {

@@ -169,6 +169,31 @@ class SupabaseAuthService:
             self._jwks_client = PyJWKClient(self.jwks_url, timeout=10.0)
         return self._jwks_client
 
+    def warm_signing_keys(self) -> None:
+        if not self.settings.supabase_url or not self.settings.supabase_anon_key:
+            return
+        self._get_jwks_client().get_signing_keys()
+
+    def has_cached_signing_key(self, access_token: str) -> bool:
+        client = self._jwks_client
+        cache = getattr(client, "jwk_set_cache", None) if client is not None else None
+        if cache is None:
+            return False
+        cached = cache.get()
+        if not isinstance(cached, dict):
+            return False
+        keys = cached.get("keys")
+        if not isinstance(keys, list) or not keys:
+            return False
+        try:
+            header = jwt.get_unverified_header(access_token)
+        except InvalidTokenError:
+            return False
+        kid = header.get("kid")
+        if not isinstance(kid, str) or not kid:
+            return False
+        return any(isinstance(entry, dict) and entry.get("kid") == kid for entry in keys)
+
     @asynccontextmanager
     async def _http(self) -> AsyncIterator[httpx.AsyncClient]:
         if self.http_client is not None:
@@ -315,6 +340,13 @@ class LocalDevAuthService:
             token_type="access",
             allow_expired=allow_expired,
         )
+
+    def warm_signing_keys(self) -> None:
+        return None
+
+    def has_cached_signing_key(self, access_token: str) -> bool:
+        del access_token
+        return True
 
     def _issue_tokens(self, identity: AuthenticatedIdentity) -> TokenBundle:
         now = datetime.now(UTC)

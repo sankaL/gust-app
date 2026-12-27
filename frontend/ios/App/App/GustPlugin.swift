@@ -8,12 +8,13 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
     let identifier = "GustPlugin"
     let jsName = "GustNative"
     let pluginMethods = [
-        "request", "record", "stop", "interrupt", "recordingState", "drafts", "useDraft",
+        "request", "bootstrap", "awaitBootstrap", "saveSnapshot", "setTheme",
+        "record", "stop", "interrupt", "recordingState", "drafts", "useDraft",
         "takePushTask", "saveText", "upload", "discard", "play", "shareDraft", "unlock",
         "openSettings", "enablePush", "pushState", "haptic"
     ].compactMap { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
 
-    private let transport = GustTransport()
+    private let transport = GustTransport.shared
     private let recorder = GustRecorder()
     private var authPending: Task<Void, Never>?
     private var recorderPending: Task<Void, Never>?
@@ -124,15 +125,74 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
         return id
     }
 
+    @MainActor
+    private func syncAuthorizedOwnerAfterAuthResponse(path: String, status: Int) {
+        if path.hasPrefix("/auth/session"), (200..<300).contains(status) {
+            self.authorizedOwner = self.transport.owner
+        }
+        if self.transport.owner != self.authorizedOwner {
+            self.polling?.invalidate()
+            self.recorder.stopPlayback()
+            try? self.recorder.interrupt()
+            self.authorizedOwner = nil
+            GustPush.task = nil
+            GustPush.openReview = false
+        }
+    }
+
+    @objc func bootstrap(_ call: CAPPluginCall) {
+        respond(call) {
+            let peek = try self.transport.peekBootstrap(localPort: call.getInt("localPort"))
+            var result: JSObject = ["hasSession": peek.hasSession]
+            if let live = peek.live {
+                self.syncAuthorizedOwnerAfterAuthResponse(path: "/auth/session/bootstrap", status: live.status)
+                result["live"] = self.payload(live)
+            } else if let snapshot = peek.snapshot {
+                result["snapshot"] = snapshot
+            }
+            return result
+        }
+    }
+
+    @objc func awaitBootstrap(_ call: CAPPluginCall) {
+        respond(call, lane: .auth) {
+            let response = try await self.transport.awaitBootstrap(localPort: call.getInt("localPort"))
+            self.syncAuthorizedOwnerAfterAuthResponse(path: "/auth/session/bootstrap", status: response.status)
+            return self.payload(response)
+        }
+    }
+
+    @objc func saveSnapshot(_ call: CAPPluginCall) {
+        respond(call) {
+            let owner = try self.owner()
+            guard let body = call.getString("body") else { throw GustNativeError.invalidRequest }
+            self.transport.saveSnapshot(owner: owner, rawBody: body)
+            return [:]
+        }
+    }
+
+    @objc func setTheme(_ call: CAPPluginCall) {
+        let preference = call.getString("preference") ?? "light"
+        let normalized = ["light", "dark", "system"].contains(preference) ? preference : "light"
+        DispatchQueue.main.async {
+            UserDefaults.standard.set(normalized, forKey: GustThemeChrome.defaultsKey)
+            if let controller = self.bridge?.viewController as? GustViewController {
+                controller.applySurfaceChrome(preference: normalized)
+            }
+            call.resolve([:])
+        }
+    }
+
     @objc func request(_ call: CAPPluginCall) {
         let path = call.getString("path") ?? ""
         let isAuthMutation = ["/auth/session/login", "/auth/session/dev-login", "/auth/session/logout"].contains(path)
-        let isSessionRead = path == "/auth/session"
+        let isSessionRead = path == "/auth/session" || path == "/auth/session/bootstrap"
         respond(call, lane: (isAuthMutation || isSessionRead) ? .auth : .concurrent) {
             try self.transport.configure(localPort: call.getInt("localPort"))
             guard let path = call.getString("path"), let method = call.getString("method"),
                   path != "/captures/voice" else { throw GustNativeError.invalidRequest }
             if isAuthMutation {
+                self.transport.invalidateBootstrapState(clearDisk: true)
                 self.polling?.invalidate()
                 try? self.recorder.interrupt()
                 self.recorder.stopPlayback()
@@ -141,17 +201,7 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
                 GustPush.openReview = false
             }
             let response = try await self.transport.send(path: path, method: method, json: call.getString("body"))
-            if path.hasPrefix("/auth/session"), (200..<300).contains(response.status) {
-                self.authorizedOwner = self.transport.owner
-            }
-            if self.transport.owner != self.authorizedOwner {
-                self.polling?.invalidate()
-                self.recorder.stopPlayback()
-                try? self.recorder.interrupt()
-                self.authorizedOwner = nil
-                GustPush.task = nil
-                GustPush.openReview = false
-            }
+            self.syncAuthorizedOwnerAfterAuthResponse(path: path, status: response.status)
             return self.payload(response)
         }
     }
@@ -266,14 +316,19 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
     }
 
     @objc func drafts(_ call: CAPPluginCall) {
+        let includeBytes = call.getBool("includeBytes") ?? true
         respond(call) {
             let owner = try self.owner()
             let recorder = self.recorder
             let activeId = self.recorder.active?.id
             let (drafts, bytes) = try await Task.detached(priority: .userInitiated) {
-                (try recorder.list(owner: owner, excludingActiveId: activeId), try recorder.storageBytes(owner: owner))
+                let items = try recorder.list(owner: owner, excludingActiveId: activeId)
+                let size = includeBytes ? try recorder.storageBytes(owner: owner) : nil
+                return (items, size)
             }.value
-            return ["drafts": drafts.map(self.describe), "storageBytes": bytes]
+            var response: JSObject = ["drafts": drafts.map(self.describe)]
+            if let bytes { response["storageBytes"] = bytes }
+            return response
         }
     }
 

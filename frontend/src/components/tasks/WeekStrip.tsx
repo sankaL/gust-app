@@ -2,13 +2,15 @@ import { addDaysIso } from '../../lib/dateUtils'
 
 const DAYS_BEFORE_TODAY = 1
 const DAYS_SHOWN = 7
+const SHORT_WEEKDAY_FORMATTER = new Intl.DateTimeFormat(undefined, { weekday: 'short' })
+const FULL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' })
 
 function dayParts(isoDate: string) {
   const date = new Date(`${isoDate}T12:00:00`)
   return {
-    weekday: new Intl.DateTimeFormat(undefined, { weekday: 'short' }).format(date).toUpperCase(),
+    weekday: SHORT_WEEKDAY_FORMATTER.format(date).toUpperCase(),
     day: date.getDate(),
-    fullLabel: new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(date),
+    fullLabel: FULL_DATE_FORMATTER.format(date),
   }
 }
 

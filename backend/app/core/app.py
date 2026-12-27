@@ -1,8 +1,12 @@
+import asyncio
+import contextlib
+import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.routes import (
@@ -16,6 +20,7 @@ from app.api.routes import (
     notifications,
     tasks,
 )
+from app.core.concurrency import run_blocking
 from app.core.errors import (
     ApiError,
     api_error_handler,
@@ -32,7 +37,18 @@ from app.db.engine import dispose_all_engines
 from app.db.migrations import MigrationVersionError, check_required_revision
 from app.mcp.server import install_mcp
 from app.services.ai_clients import open_ai_clients
-from app.services.auth import build_auth_service, shared_auth_http_client
+from app.services.auth import SupabaseAuthService, build_auth_service, shared_auth_http_client
+
+logger = logging.getLogger("gust.api")
+
+
+async def _warm_auth_signing_keys(auth_service: SupabaseAuthService) -> None:
+    try:
+        await asyncio.wait_for(run_blocking(auth_service.warm_signing_keys), timeout=10.0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("jwks_warmup_skipped")
 
 
 @asynccontextmanager
@@ -40,16 +56,29 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     if settings.run_startup_checks:
         check_required_revision(settings.database_url, settings.required_alembic_revision)
+    warmup_task: asyncio.Task[None] | None = None
     async with AsyncExitStack() as stack:
         app.state.ai_clients = await stack.enter_async_context(open_ai_clients(settings))
-        await stack.enter_async_context(
-            shared_auth_http_client(getattr(app.state, "auth_service", None))
-        )
+        auth_service = getattr(app.state, "auth_service", None)
+        await stack.enter_async_context(shared_auth_http_client(auth_service))
+        if (
+            isinstance(auth_service, SupabaseAuthService)
+            and settings.app_env.strip().lower() != "test"
+        ):
+            # Pre-fetch Supabase JWKS off the startup path so the first request after a
+            # Railway wake-up validates JWTs locally without blocking on a JWKS round trip.
+            warmup_task = asyncio.create_task(_warm_auth_signing_keys(auth_service))
         mcp_runtime = getattr(app.state, "mcp_runtime", None)
         if mcp_runtime is not None:
             # Mounting the MCP app skips its own lifespan, so its session manager runs here.
             await stack.enter_async_context(mcp_runtime.run())
-        yield
+        try:
+            yield
+        finally:
+            if warmup_task is not None and not warmup_task.done():
+                warmup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await warmup_task
     dispose_all_engines()
 
 
@@ -80,6 +109,7 @@ def create_app() -> FastAPI:
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Content-Type", "X-CSRF-Token"],
         )
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts(settings))
     app.add_middleware(
         RequestContextMiddleware,

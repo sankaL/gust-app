@@ -20,7 +20,7 @@ import {
   updateTaskDetailCache,
 } from '../lib/taskQueryCache'
 import { refreshTaskScreenQueries, type TaskStatusSegment } from '../lib/taskScreenCache'
-import { requireCsrfToken } from '../lib/sessionSecurity'
+import { ensureCsrfToken } from '../lib/sessionSecurity'
 
 type Notifications = {
   dismiss: (id: string) => void
@@ -94,7 +94,7 @@ export function useOpenTaskActions({
       markTaskPending(task.id, true)
       return prepareOptimisticTaskStatus(queryClient, task, 'completed', new Date().toISOString())
     },
-    mutationFn: (task: TaskSummary) => completeTask(task.id, requireCsrfToken(session)),
+    mutationFn: async (task: TaskSummary) => completeTask(task.id, await ensureCsrfToken(session, queryClient)),
     onSuccess: (task) => {
       syncTaskCaches(queryClient, task)
       const notificationId = notifications.show({
@@ -104,7 +104,7 @@ export function useOpenTaskActions({
         onAction: async () => {
           notifications.update(notificationId, { type: 'loading', message: `Undoing ${task.title}...`, actionLabel: undefined, onAction: undefined, dismissible: false, durationMs: null })
           try {
-            const reopened = await reopenTask(task.id, requireCsrfToken(session))
+            const reopened = await reopenTask(task.id, await ensureCsrfToken(session, queryClient))
             adjustGroupOpenCount(queryClient, reopened.group.id, 1)
             syncTaskCaches(queryClient, reopened)
             notifications.dismiss(notificationId)
@@ -139,7 +139,7 @@ export function useOpenTaskActions({
       updateTaskDetailCache(queryClient, { ...task, deleted_at: new Date().toISOString() })
       return { snapshots }
     },
-    mutationFn: ({ task, scope }: { task: TaskSummary; scope: TaskDeleteScope }) => deleteTask(task.id, requireCsrfToken(session), scope),
+    mutationFn: async ({ task, scope }: { task: TaskSummary; scope: TaskDeleteScope }) => deleteTask(task.id, await ensureCsrfToken(session, queryClient), scope),
     onSuccess: (deletedTask, { task, scope }) => {
       syncTaskCaches(queryClient, deletedTask)
       onDeleteFinished()
@@ -151,7 +151,7 @@ export function useOpenTaskActions({
         onAction: async () => {
           notifications.update(notificationId, { type: 'loading', message: `Restoring ${task.title}...`, actionLabel: undefined, onAction: undefined, dismissible: false, durationMs: null })
           try {
-            const restored = await restoreTask(task.id, requireCsrfToken(session))
+            const restored = await restoreTask(task.id, await ensureCsrfToken(session, queryClient))
             adjustGroupOpenCount(queryClient, restored.group.id, 1)
             syncTaskCaches(queryClient, restored)
             notifications.dismiss(notificationId)

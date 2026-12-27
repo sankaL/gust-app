@@ -5,6 +5,8 @@ import {
   updateSessionTimezone,
   type SessionStatus,
 } from '../lib/api'
+import { waitForLiveBootstrap } from '../lib/bootstrap'
+import { iosBuild } from '../lib/ios'
 
 type TimezoneSyncStatus = 'checking' | 'ready' | 'error'
 
@@ -48,7 +50,14 @@ export function useSessionTimezoneSync(
   const abortControllerRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(false)
   const generationRef = useRef(0)
-  const [status, setStatus] = useState<TimezoneSyncStatus>('checking')
+  const [status, setStatus] = useState<TimezoneSyncStatus>(() => {
+    if (!session?.signed_in) return 'ready'
+    try {
+      return session.timezone === getBrowserTimezone() ? 'ready' : 'checking'
+    } catch {
+      return 'checking'
+    }
+  })
   sessionRef.current = session
 
   const synchronize = useCallback((): Promise<void> => {
@@ -57,13 +66,12 @@ export function useSessionTimezoneSync(
     const operation = (async () => {
       const generation = generationRef.current
       const isCurrent = () => mountedRef.current && generation === generationRef.current
-      const current = queryClient.getQueryData<SessionStatus>(['session-status']) ?? sessionRef.current
+      let current = queryClient.getQueryData<SessionStatus>(['session-status']) ?? sessionRef.current
       if (!current?.signed_in) {
         if (isCurrent()) setStatus('ready')
         return
       }
 
-      if (isCurrent()) setStatus('checking')
       const abortController = new AbortController()
       abortControllerRef.current = abortController
       let timeoutId: number | undefined
@@ -72,6 +80,18 @@ export function useSessionTimezoneSync(
         if (current.timezone === browserTimezone) {
           if (isCurrent()) setStatus('ready')
           return
+        }
+        if (isCurrent()) setStatus('checking')
+        if (!current.csrf_token && iosBuild) {
+          const live = await waitForLiveBootstrap()
+          if (!isCurrent()) return
+          if (live) {
+            current = live
+            if (!current.signed_in || current.timezone === browserTimezone) {
+              setStatus('ready')
+              return
+            }
+          }
         }
         const csrfToken = current.csrf_token
         if (!csrfToken) throw new Error('Session CSRF token is unavailable.')

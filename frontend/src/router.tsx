@@ -1,21 +1,23 @@
 import { lazy, type ComponentType } from 'react'
 import { createBrowserRouter } from 'react-router-dom'
 
+import { AppShell } from './components/AppShell'
 import { LoginRoute } from './routes/LoginRoute'
-import { ManageGroupsRoute } from './routes/ManageGroupsRoute'
 import { RootRoute } from './routes/RootRoute'
+import { TasksRoute } from './routes/TasksRoute'
 
 function lazyRoute<T extends ComponentType>(loader: () => Promise<T>) {
   return lazy(async () => ({ default: await loader() }))
 }
 
-const AppShell = lazyRoute(() => import('./components/AppShell').then((module) => module.AppShell))
 const CaptureRoute = lazyRoute(() =>
   import('./routes/CaptureRoute').then((module) => module.CaptureRoute)
 )
-const TasksRoute = lazyRoute(() => import('./routes/TasksRoute').then((module) => module.TasksRoute))
 const CompletedTasksRoute = lazyRoute(() =>
   import('./routes/CompletedTasksRoute').then((module) => module.CompletedTasksRoute)
+)
+const ManageGroupsRoute = lazyRoute(() =>
+  import('./routes/ManageGroupsRoute').then((module) => module.ManageGroupsRoute)
 )
 const TaskDetailRoute = lazyRoute(() =>
   import('./routes/TaskDetailRoute').then((module) => module.TaskDetailRoute)

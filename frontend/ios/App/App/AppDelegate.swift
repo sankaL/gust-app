@@ -4,6 +4,7 @@ import UserNotifications
 
 class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        GustTransport.shared.startLaunchPrefetch()
         UNUserNotificationCenter.current().delegate = self
         Task { @MainActor in
             let settings = await UNUserNotificationCenter.current().notificationSettings()

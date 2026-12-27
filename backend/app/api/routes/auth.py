@@ -4,14 +4,19 @@ import contextlib
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 
+from app.api.routes.captures import ExtractedTaskResponse, _build_extracted_task_response
+from app.api.routes.groups import GroupResponse, _build_group_response
+from app.api.routes.tasks import PaginatedTaskListResponse, _build_task_summary
 from app.core.concurrency import run_blocking
 from app.core.dependencies import (
     get_auth_service,
     get_optional_session_context,
+    get_task_service,
     require_csrf,
+    resolve_optional_authenticated_identity,
 )
 from app.core.errors import (
     AuthEmailNotAllowedError,
@@ -29,20 +34,32 @@ from app.core.security import (
     set_session_cookies,
 )
 from app.core.settings import Settings, get_settings
+from app.core.timing import timed_stage
 from app.db.engine import user_connection_scope
 from app.db.repositories import (
+    EmailNotAllowedLookupError,
+    ExtractedTaskRecord,
+    GroupSummaryRecord,
     SessionContext,
     ensure_inbox_group,
     get_session_context,
     get_user,
     is_email_allowed,
+    list_extracted_tasks,
+    list_groups_with_counts,
     list_open_tasks_with_reminders,
+    list_tasks,
     update_user_timezone,
     upsert_user,
 )
 from app.services.apple_push import remove_installation
-from app.services.auth import AuthenticatedSession, AuthService, LocalDevAuthService
-from app.services.task_service import TaskService
+from app.services.auth import (
+    AuthenticatedIdentity,
+    AuthenticatedSession,
+    AuthService,
+    LocalDevAuthService,
+)
+from app.services.task_service import PaginatedTaskList, TaskService
 
 router = APIRouter()
 
@@ -55,6 +72,7 @@ OptionalSessionContextDep = Annotated[
 ]
 RequiredSessionContextDep = Annotated[SessionContext, Depends(require_csrf)]
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+TaskServiceDep = Annotated[TaskService, Depends(get_task_service)]
 
 
 class UserSummary(BaseModel):
@@ -69,6 +87,12 @@ class SessionStatusResponse(BaseModel):
     timezone: str | None = None
     inbox_group_id: str | None = None
     csrf_token: str | None = None
+
+
+class BootstrapResponse(SessionStatusResponse):
+    groups: list[GroupResponse] = Field(default_factory=list)
+    tasks: PaginatedTaskListResponse | None = None
+    pending_tasks: list[ExtractedTaskResponse] = Field(default_factory=list)
 
 
 class TimezoneUpdateRequest(BaseModel):
@@ -102,6 +126,72 @@ async def get_session_status(
 
     csrf_token = ensure_csrf_cookie(response, settings, request.cookies.get(CSRF_COOKIE))
     return _build_session_status_response(session_context, csrf_token)
+
+
+@router.get("/bootstrap", response_model=BootstrapResponse)
+async def get_session_bootstrap(
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+    auth_service: AuthServiceDep,
+    task_service: TaskServiceDep,
+    limit: int = Query(50, ge=1, le=100),
+) -> BootstrapResponse:
+    """Return session status, groups, first open-task page, and pending captures in one shot.
+
+    Executes auth verification plus all three startup reads inside a single user-scoped DB
+    transaction so mobile cold starts avoid multi-request waterfalls and repeated NullPool
+    connections.
+    """
+    identity = await resolve_optional_authenticated_identity(
+        request=request,
+        response=response,
+        settings=settings,
+        auth_service=auth_service,
+    )
+    if identity is None:
+        clear_session_cookies(response, settings)
+        clear_csrf_cookie(response, settings)
+        return BootstrapResponse(signed_in=False)
+
+    try:
+        loaded = await run_blocking(
+            _load_bootstrap_workspace,
+            settings.database_url,
+            identity,
+            task_service,
+            limit,
+        )
+    except AuthEmailNotAllowedError:
+        clear_session_cookies(response, settings)
+        clear_csrf_cookie(response, settings)
+        raise
+
+    if loaded is None:
+        clear_session_cookies(response, settings)
+        clear_csrf_cookie(response, settings)
+        return BootstrapResponse(signed_in=False)
+
+    session_context, user_groups, paginated_tasks, pending_tasks = loaded
+    csrf_token = ensure_csrf_cookie(response, settings, request.cookies.get(CSRF_COOKIE))
+    return BootstrapResponse(
+        signed_in=True,
+        user=UserSummary(
+            id=session_context.user.id,
+            email=session_context.user.email,
+            display_name=session_context.user.display_name,
+        ),
+        timezone=session_context.user.timezone,
+        inbox_group_id=session_context.inbox_group_id,
+        csrf_token=csrf_token,
+        groups=[_build_group_response(group) for group in user_groups],
+        tasks=PaginatedTaskListResponse(
+            items=[_build_task_summary(item) for item in paginated_tasks.items],
+            has_more=paginated_tasks.has_more,
+            next_cursor=paginated_tasks.next_cursor,
+        ),
+        pending_tasks=[_build_extracted_task_response(task) for task in pending_tasks],
+    )
 
 
 @router.post("/login", response_model=SessionStatusResponse)
@@ -219,6 +309,57 @@ async def update_timezone(
 
     csrf_token = ensure_csrf_cookie(response, settings, request.cookies.get(CSRF_COOKIE))
     return _build_session_status_response(updated_context, csrf_token)
+
+
+def _load_bootstrap_workspace(
+    database_url: str,
+    identity: AuthenticatedIdentity,
+    task_service: TaskService,
+    limit: int,
+) -> (
+    tuple[
+        SessionContext,
+        list[GroupSummaryRecord],
+        PaginatedTaskList,
+        list[ExtractedTaskRecord],
+    ]
+    | None
+):
+    with user_connection_scope(database_url, user_id=identity.user_id) as connection:
+        with timed_stage("auth.session.resolve"):
+            try:
+                session_context = get_session_context(
+                    connection,
+                    identity.user_id,
+                    allowed_email=identity.email,
+                )
+            except EmailNotAllowedLookupError as exc:
+                raise AuthEmailNotAllowedError() from exc
+        if session_context is None:
+            return None
+
+        with timed_stage("db.bootstrap.workspace"):
+            user_groups = list_groups_with_counts(connection, user_id=session_context.user.id)
+            task_rows, has_more, next_cursor = list_tasks(
+                connection,
+                user_id=session_context.user.id,
+                status="open",
+                limit=limit,
+            )
+            pending_tasks = list_extracted_tasks(
+                connection,
+                user_id=session_context.user.id,
+                status="pending",
+            )
+
+    paginated_tasks = task_service.build_paginated_task_list(
+        task_rows=task_rows,
+        has_more=has_more,
+        next_cursor=next_cursor,
+        status="open",
+        user_timezone=session_context.user.timezone,
+    )
+    return session_context, user_groups, paginated_tasks, pending_tasks
 
 
 def _remove_apple_installation(settings: Settings, user_id: str, user_timezone: str) -> None:

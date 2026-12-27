@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PluginListenerHandle } from '@capacitor/core'
 
+import { waitForLiveBootstrap } from '../../lib/bootstrap'
 import { gustNative, iosBuild, type NativeDraft } from '../../lib/ios'
 
 export function useNativeRecorder(onSaved: (draft: NativeDraft) => void, signedIn: boolean, timezone?: string | null) {
@@ -25,7 +26,7 @@ export function useNativeRecorder(onSaved: (draft: NativeDraft) => void, signedI
     if (!iosBuild || !signedIn) return
     const seq = ++refreshSeq.current
     try {
-      const result = await gustNative.drafts()
+      const result = await gustNative.drafts({ includeBytes: false })
       if (mounted.current && seq === refreshSeq.current) setDrafts(result.drafts)
     } catch {
       if (mounted.current && seq === refreshSeq.current) setError('Saved recordings could not be loaded.')
@@ -84,6 +85,9 @@ export function useNativeRecorder(onSaved: (draft: NativeDraft) => void, signedI
     setLoading(true)
     setError(null)
     try {
+      if (!signedIn) {
+        await waitForLiveBootstrap()
+      }
       const result = await gustNative.record({ timezone: timezone ?? undefined })
       if (!mounted.current || cancelRequested.current) {
         if (result.recording) void gustNative.interrupt().catch(() => undefined)

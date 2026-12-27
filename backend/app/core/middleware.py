@@ -79,6 +79,41 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         request: Request,
         call_next,
     ) -> tuple[Response, dict[str, str]]:
+        access_token = (
+            None if is_mcp_path(request.url.path) else request.cookies.get(ACCESS_TOKEN_COOKIE)
+        )
+        has_cached_key = getattr(self.auth_service, "has_cached_signing_key", None)
+        if access_token and callable(has_cached_key) and has_cached_key(access_token):
+            with timed_stage("auth.token"):
+                user_id = await run_blocking(
+                    self._rate_limit_subject,
+                    access_token,
+                    request,
+                )
+            if user_id is not None:
+                rate_limit, user_rate_limit = (
+                    await self.rate_limiter.evaluate_ip_and_user_request(
+                        request=request,
+                        user_id=user_id,
+                    )
+                )
+                if rate_limit is not None and rate_limit.exceeded:
+                    return self._rate_limited_response(request, rate_limit.headers), {}
+                if user_rate_limit is not None and user_rate_limit.exceeded:
+                    return self._rate_limited_response(request, user_rate_limit.headers), {}
+                response = await call_next(request)
+                response_rate_limit = user_rate_limit or rate_limit
+                return (
+                    response,
+                    response_rate_limit.headers if response_rate_limit is not None else {},
+                )
+
+            rate_limit = await self.rate_limiter.evaluate_ip_request(request=request)
+            if rate_limit is not None and rate_limit.exceeded:
+                return self._rate_limited_response(request, rate_limit.headers), {}
+            response = await call_next(request)
+            return response, rate_limit.headers if rate_limit is not None else {}
+
         rate_limit = await self.rate_limiter.evaluate_ip_request(request=request)
         if rate_limit is not None and rate_limit.exceeded:
             return self._rate_limited_response(request, rate_limit.headers), {}
@@ -106,7 +141,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         if access_token:
             with timed_stage("auth.token"):
                 # Validation can fetch Supabase's signing keys over the network.
-                return await run_blocking(self._rate_limit_subject, access_token)
+                return await run_blocking(self._rate_limit_subject, access_token, request)
 
         refresh_token = request.cookies.get(REFRESH_TOKEN_COOKIE)
         if not refresh_token:
@@ -123,9 +158,17 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         request.state.prefetched_session = prefetched_session
         return prefetched_session.identity.user_id
 
-    def _rate_limit_subject(self, access_token: str) -> str | None:
+    def _rate_limit_subject(
+        self,
+        access_token: str,
+        request: Request | None = None,
+    ) -> str | None:
         try:
-            return self.auth_service.validate_access_token(access_token).user_id
+            identity = self.auth_service.validate_access_token(access_token)
+            if request is not None:
+                request.state.validated_identity = identity
+                request.state.validated_auth_service = self.auth_service
+            return identity.user_id
         except ExpiredSignatureError:
             try:
                 return self.auth_service.validate_access_token(

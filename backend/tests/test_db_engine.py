@@ -25,12 +25,24 @@ class _Dialect:
 class _ConnectionStub:
     def __init__(self, dialect_name: str) -> None:
         self.dialect = _Dialect(dialect_name)
+        self.statements: list[str] = []
         self.calls: list[dict[str, str]] = []
 
     def execute(self, statement, params):  # type: ignore[no-untyped-def]
-        del statement
+        self.statements.append(str(statement))
         self.calls.append(params)
         return None
+
+
+def _applied_settings(connection: _ConnectionStub) -> list[tuple[str, str]]:
+    assert len(connection.calls) == 1
+    params = connection.calls[0]
+    pairs: list[tuple[str, str]] = []
+    index = 0
+    while f"setting_name_{index}" in params:
+        pairs.append((params[f"setting_name_{index}"], params[f"setting_value_{index}"]))
+        index += 1
+    return pairs
 
 
 def test_apply_database_actor_ignores_non_postgres_connections() -> None:
@@ -46,15 +58,9 @@ def test_apply_database_actor_sets_sentinel_user_for_internal_jobs() -> None:
 
     _apply_database_actor(connection, DatabaseActor(is_internal_job=True))
 
-    assert connection.calls == [
-        {
-            "setting_name": DATABASE_USER_ID_SETTING,
-            "setting_value": INTERNAL_JOB_SENTINEL_USER_ID,
-        },
-        {
-            "setting_name": DATABASE_INTERNAL_JOB_SETTING,
-            "setting_value": "true",
-        },
+    assert _applied_settings(connection) == [
+        (DATABASE_USER_ID_SETTING, INTERNAL_JOB_SENTINEL_USER_ID),
+        (DATABASE_INTERNAL_JOB_SETTING, "true"),
     ]
 
 
@@ -63,15 +69,9 @@ def test_apply_database_actor_sets_explicit_user_id_for_user_scoped_transactions
 
     _apply_database_actor(connection, DatabaseActor(user_id="11111111-1111-1111-1111-111111111111"))
 
-    assert connection.calls == [
-        {
-            "setting_name": DATABASE_USER_ID_SETTING,
-            "setting_value": "11111111-1111-1111-1111-111111111111",
-        },
-        {
-            "setting_name": DATABASE_INTERNAL_JOB_SETTING,
-            "setting_value": "false",
-        },
+    assert _applied_settings(connection) == [
+        (DATABASE_USER_ID_SETTING, "11111111-1111-1111-1111-111111111111"),
+        (DATABASE_INTERNAL_JOB_SETTING, "false"),
     ]
 
 
@@ -83,15 +83,9 @@ def test_apply_database_actor_sets_mcp_token_lookup_without_a_user() -> None:
     # The 0020 token-lookup policy must read the same setting name; no user ID is set.
     migration = Path(__file__).resolve().parents[1] / "alembic/versions/0020_mcp_agent_access.py"
     assert f"current_setting('{DATABASE_MCP_TOKEN_LOOKUP_SETTING}', true)" in migration.read_text()
-    assert connection.calls == [
-        {
-            "setting_name": DATABASE_INTERNAL_JOB_SETTING,
-            "setting_value": "false",
-        },
-        {
-            "setting_name": DATABASE_MCP_TOKEN_LOOKUP_SETTING,
-            "setting_value": "true",
-        },
+    assert _applied_settings(connection) == [
+        (DATABASE_INTERNAL_JOB_SETTING, "false"),
+        (DATABASE_MCP_TOKEN_LOOKUP_SETTING, "true"),
     ]
 
 
@@ -101,7 +95,7 @@ def test_apply_database_actor_leaves_mcp_token_lookup_unset_for_users() -> None:
     _apply_database_actor(connection, DatabaseActor(user_id="11111111-1111-1111-1111-111111111111"))
 
     assert all(
-        call["setting_name"] != DATABASE_MCP_TOKEN_LOOKUP_SETTING for call in connection.calls
+        name != DATABASE_MCP_TOKEN_LOOKUP_SETTING for name, _ in _applied_settings(connection)
     )
 
 
@@ -165,3 +159,43 @@ def test_postgres_null_pool_disables_pooling_and_keepalives() -> None:
         "poolclass": NullPool,
         "hide_parameters": True,
     }
+
+
+def test_postgres_sleep_safe_pool_reuses_connections_without_keepalives() -> None:
+    options = engine_options(
+        "postgresql+psycopg://gust:secret@db.example.test:5432/postgres",
+        use_null_pool=True,
+        idle_dispose_seconds=45.0,
+    )
+
+    assert options == {
+        "pool_size": 3,
+        "max_overflow": 5,
+        "pool_pre_ping": True,
+        "pool_recycle": 45,
+        "connect_args": {"keepalives": 0},
+        "hide_parameters": True,
+    }
+
+
+def test_idle_dispose_timer_disposes_engine_after_inactivity() -> None:
+    import time
+
+    from app.db.engine import _engine_registry, _schedule_idle_dispose, dispose_all_engines
+
+    class _FakeEngine:
+        def __init__(self) -> None:
+            self.disposed = 0
+
+        def dispose(self) -> None:
+            self.disposed += 1
+
+    url = "postgresql+psycopg://gust:secret@idle-test.example:5432/postgres"
+    fake = _FakeEngine()
+    _engine_registry[url] = fake  # type: ignore[assignment]
+    try:
+        _schedule_idle_dispose(url, fake, 0.08)  # type: ignore[arg-type]
+        time.sleep(0.18)
+        assert fake.disposed == 1
+    finally:
+        dispose_all_engines()

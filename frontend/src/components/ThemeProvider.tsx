@@ -9,6 +9,7 @@ import {
   type ThemePalette,
   type ThemePreference,
 } from '../lib/theme'
+import { gustNative, iosBuild } from '../lib/ios'
 import { ThemeContext } from '../hooks/useTheme'
 
 function useSystemDarkMode() {
@@ -33,6 +34,11 @@ export function ThemeProvider({ children }: PropsWithChildren) {
   useLayoutEffect(() => {
     applyThemeToDocument(resolvedTheme, palette)
   }, [palette, resolvedTheme])
+
+  useEffect(() => {
+    if (!iosBuild) return
+    void gustNative.setTheme({ preference }).catch(() => undefined)
+  }, [preference])
 
   const setPreference = useCallback((next: ThemePreference) => {
     writeThemePreference(next)

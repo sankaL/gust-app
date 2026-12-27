@@ -204,6 +204,10 @@ class SessionContext:
     inbox_group_id: str
 
 
+class EmailNotAllowedLookupError(Exception):
+    """Raised when a session lookup finds an email outside allowed_users."""
+
+
 @dataclass
 class NotificationPreferencesRecord:
     user_id: str
@@ -758,13 +762,50 @@ def ensure_inbox_group(connection: Connection, *, user_id: str) -> GroupRecord:
     return _row_to_group(existing)
 
 
-def get_session_context(connection: Connection, user_id: str) -> SessionContext | None:
-    user = get_user(connection, user_id)
-    if user is None:
+def get_session_context(
+    connection: Connection,
+    user_id: str,
+    *,
+    allowed_email: str | None = None,
+) -> SessionContext | None:
+    columns: list[sa.ColumnElement[object] | sa.Table] = [
+        users,
+        groups.c.id.label("inbox_group_id"),
+    ]
+    if allowed_email is not None:
+        normalized_email = normalize_email(allowed_email)
+        columns.append(
+            sa.exists(
+                sa.select(sa.literal(1)).where(
+                    sa.func.lower(sa.func.trim(allowed_users.c.email)) == normalized_email
+                )
+            ).label("email_allowed")
+        )
+
+    row = connection.execute(
+        sa.select(*columns)
+        .outerjoin(
+            groups,
+            sa.and_(groups.c.user_id == users.c.id, groups.c.system_key == "inbox"),
+        )
+        .where(users.c.id == user_id)
+    ).first()
+
+    if row is None:
+        if allowed_email is not None and not is_email_allowed(connection, email=allowed_email):
+            raise EmailNotAllowedLookupError()
         return None
 
-    inbox_group = ensure_inbox_group(connection, user_id=user_id)
-    return SessionContext(user=user, inbox_group_id=inbox_group.id)
+    if allowed_email is not None and not bool(row.email_allowed):
+        raise EmailNotAllowedLookupError()
+
+    user = _row_to_user(row)
+    inbox_group_id = (
+        str(row.inbox_group_id)
+        if row.inbox_group_id is not None
+        else ensure_inbox_group(connection, user_id=user_id).id
+    )
+    return SessionContext(user=user, inbox_group_id=inbox_group_id)
 
 
 def get_group(connection: Connection, *, user_id: str, group_id: str) -> GroupRecord | None:

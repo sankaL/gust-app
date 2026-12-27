@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <meta name="theme-color" content="#ecf1ed" />
+    <style>
+      html, body { margin: 0; background-color: #ecf1ed; color: #1b2a22; }
+      html[data-theme="dark"], html[data-theme="dark"] body { background-color: #12172b; color: #f2f4fb; }
+    </style>
     <script>
       // Mirrors src/lib/theme.ts (key gust_theme, dark theme-color): apply the saved theme before
       // first paint so dark-mode users do not see a light flash while the app loads.

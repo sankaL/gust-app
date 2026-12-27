@@ -1,25 +1,15 @@
 import { useState, type PropsWithChildren } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
 
 import { NotificationsProvider } from './components/Notifications'
 import { ThemeProvider } from './components/ThemeProvider'
+import { createAppQueryClient } from './lib/queryTuning'
 
-export function AppProviders({ children }: PropsWithChildren) {
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            retry: 1,
-            staleTime: 30_000,
-            refetchOnWindowFocus: false
-          },
-          mutations: {
-            retry: 0
-          }
-        }
-      })
-  )
+export function AppProviders({
+  children,
+  queryClient: providedQueryClient,
+}: PropsWithChildren<{ queryClient?: QueryClient }>) {
+  const [queryClient] = useState(() => providedQueryClient ?? createAppQueryClient())
 
   return (
     <ThemeProvider>

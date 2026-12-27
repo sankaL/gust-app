@@ -13,6 +13,13 @@ export type SessionStatus = {
   csrf_token: string | null
 }
 
+export type BootstrapPayload = SessionStatus & {
+  groups: GroupSummary[]
+  tasks: PaginatedTasksResponse | null
+  pending_tasks: ExtractedTask[]
+  cached_at?: number
+}
+
 export type CaptureReviewResponse = {
   capture_id: string
   status: string
@@ -186,7 +193,7 @@ async function apiRequest<T>(
   return payload as T
 }
 
-function parseNativeResponse<T>(response: { status: number; body: string; requestId?: string }): T {
+export function parseNativeResponse<T>(response: { status: number; body: string; requestId?: string }): T {
   let payload: T | ApiErrorPayload | null = null
   if (response.body) {
     try {

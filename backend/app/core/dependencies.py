@@ -24,7 +24,11 @@ from app.core.security import (
 from app.core.settings import Settings, get_settings
 from app.core.timing import timed_stage
 from app.db.engine import user_connection_scope
-from app.db.repositories import SessionContext, get_session_context, is_email_allowed
+from app.db.repositories import (
+    EmailNotAllowedLookupError,
+    SessionContext,
+    get_session_context,
+)
 from app.services.agent_access import AgentAccessService
 from app.services.auth import (
     AuthenticatedIdentity,
@@ -132,22 +136,28 @@ def get_group_service(
     return GroupService(settings=settings, task_service=task_service)
 
 
-async def get_optional_session_context(
+async def resolve_optional_authenticated_identity(
     request: Request,
     response: Response,
-    settings: SettingsDep,
-    auth_service: Annotated[AuthService, Depends(get_auth_service)],
-) -> SessionContext | None:
+    settings: Settings,
+    auth_service: AuthService,
+) -> AuthenticatedIdentity | None:
     access_token = request.cookies.get(ACCESS_TOKEN_COOKIE)
     refresh_token = request.cookies.get(REFRESH_TOKEN_COOKIE)
     prefetched_session = getattr(request.state, "prefetched_session", None)
+    validated_identity = getattr(request.state, "validated_identity", None)
+    validated_auth_service = getattr(request.state, "validated_auth_service", None)
 
     if prefetched_session is not None:
-        identity = prefetched_session.identity
         set_session_cookies(response, settings, prefetched_session.tokens)
-    elif access_token:
+        return prefetched_session.identity
+
+    if validated_identity is not None and validated_auth_service is auth_service:
+        return validated_identity
+
+    if access_token:
         try:
-            identity = await run_blocking(auth_service.validate_access_token, access_token)
+            return await run_blocking(auth_service.validate_access_token, access_token)
         except ExpiredSignatureError:
             if not refresh_token:
                 clear_session_cookies(response, settings)
@@ -156,8 +166,8 @@ async def get_optional_session_context(
 
             try:
                 refreshed_session = await auth_service.refresh_session(refresh_token=refresh_token)
-                identity = refreshed_session.identity
                 set_session_cookies(response, settings, refreshed_session.tokens)
+                return refreshed_session.identity
             except Exception:
                 clear_session_cookies(response, settings)
                 clear_csrf_cookie(response, settings)
@@ -166,16 +176,33 @@ async def get_optional_session_context(
             clear_session_cookies(response, settings)
             clear_csrf_cookie(response, settings)
             return None
-    elif refresh_token:
+
+    if refresh_token:
         try:
             refreshed_session = await auth_service.refresh_session(refresh_token=refresh_token)
-            identity = refreshed_session.identity
             set_session_cookies(response, settings, refreshed_session.tokens)
+            return refreshed_session.identity
         except Exception:
             clear_session_cookies(response, settings)
             clear_csrf_cookie(response, settings)
             return None
-    else:
+
+    return None
+
+
+async def get_optional_session_context(
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+) -> SessionContext | None:
+    identity = await resolve_optional_authenticated_identity(
+        request=request,
+        response=response,
+        settings=settings,
+        auth_service=auth_service,
+    )
+    if identity is None:
         return None
 
     try:
@@ -194,9 +221,14 @@ def _load_session_context(
         timed_stage("auth.session.resolve"),
         user_connection_scope(database_url, user_id=identity.user_id) as connection,
     ):
-        if not is_email_allowed(connection, email=identity.email):
-            raise AuthEmailNotAllowedError()
-        return get_session_context(connection, identity.user_id)
+        try:
+            return get_session_context(
+                connection,
+                identity.user_id,
+                allowed_email=identity.email,
+            )
+        except EmailNotAllowedLookupError as exc:
+            raise AuthEmailNotAllowedError() from exc
 
 
 async def get_current_session_context(

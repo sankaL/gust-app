@@ -1,10 +1,15 @@
-import { useQuery } from '@tanstack/react-query'
+import { lazy, Suspense } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Navigate, useSearchParams } from 'react-router-dom'
 
 import { iosBuild } from '../lib/ios'
-import { OfflineCapture } from './capture/OfflineCapture'
-import { ApiError, getSessionStatus } from '../lib/api'
+import { ApiError } from '../lib/api'
+import { fetchSessionStatusForQuery, useBootstrapSyncState } from '../lib/bootstrap'
 import { defaultSignedInPath } from '../lib/device'
+
+const OfflineCapture = lazy(() =>
+  import('./capture/OfflineCapture').then((module) => ({ default: module.OfflineCapture }))
+)
 
 type AuthErrorCode = 'email_not_allowed'
 
@@ -83,7 +88,13 @@ function RootSessionResolution({
   }
 
   if (isError && !authErrorCode) {
-    return iosBuild ? <OfflineCapture onReconnect={onRetry} /> : <RootSessionError onRetry={onRetry} />
+    return iosBuild ? (
+      <Suspense fallback={<RootSessionLoading />}>
+        <OfflineCapture onReconnect={onRetry} />
+      </Suspense>
+    ) : (
+      <RootSessionError onRetry={onRetry} />
+    )
   }
 
   return <Navigate to={authErrorCode ? `/login?auth_error=${authErrorCode}` : '/login'} replace />
@@ -91,14 +102,17 @@ function RootSessionResolution({
 
 export function RootRoute() {
   const [searchParams] = useSearchParams()
+  const queryClient = useQueryClient()
+  const bootstrapSync = useBootstrapSyncState()
   const sessionQuery = useQuery({
     queryKey: ['session-status'],
-    queryFn: getSessionStatus,
+    queryFn: () => fetchSessionStatusForQuery(queryClient),
     retry: false,
   })
 
   const authErrorCode =
     resolveAuthErrorCode(searchParams.get('auth_error')) ??
+    bootstrapSync.authErrorCode ??
     (sessionQuery.error instanceof ApiError && sessionQuery.error.code === 'auth_email_not_allowed'
       ? 'email_not_allowed'
       : null)

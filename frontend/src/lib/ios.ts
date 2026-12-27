@@ -11,16 +11,25 @@ export type NativeDraft = {
   state: 'interrupted' | 'saved' | 'review'
   captureId?: string
 }
-type NativeResponse = { status: number; body: string; requestId?: string }
+export type NativeResponse = { status: number; body: string; requestId?: string }
+export type NativeBootstrapPeek = {
+  hasSession: boolean
+  snapshot?: string
+  live?: NativeResponse
+}
 type PushState = { allowed: boolean; token?: string; error?: string; environment: "development" | "production" }
 
 export const gustNative = registerPlugin<{
   request(options: { path: string; method: string; body?: string; localPort?: number }): Promise<NativeResponse>
+  bootstrap(options: { localPort?: number }): Promise<NativeBootstrapPeek>
+  awaitBootstrap(options: { localPort?: number }): Promise<NativeResponse>
+  saveSnapshot(options: { body: string }): Promise<void>
+  setTheme(options: { preference: 'light' | 'dark' | 'system' }): Promise<void>
   record(options: { timezone?: string }): Promise<{ recording: boolean; denied?: boolean }>
   stop(): Promise<NativeDraft>
   interrupt(): Promise<void>
   recordingState(): Promise<{ recording: boolean; seconds: number }>
-  drafts(): Promise<{ drafts: NativeDraft[]; storageBytes?: number }>
+  drafts(options?: { includeBytes?: boolean }): Promise<{ drafts: NativeDraft[]; storageBytes?: number }>
   saveText(options: { text: string; timezone?: string }): Promise<NativeDraft>
   useDraft(options: { id: string }): Promise<NativeDraft>
   upload(options: { id: string; retryFailed?: boolean }): Promise<NativeResponse>

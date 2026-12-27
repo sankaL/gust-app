@@ -10,7 +10,6 @@ import {
   createVoiceCapture,
   discardAllExtractedTasks,
   discardExtractedTask,
-  getSessionStatus,
   uploadNativeCapture,
   reExtractNativeCapture,
   listExtractedTasks,
@@ -20,7 +19,9 @@ import {
   type ExtractedTask,
   type SubmitCaptureResponse,
 } from '../../lib/api'
-import { requireCsrfToken } from '../../lib/sessionSecurity'
+import { fetchSessionStatusForQuery, waitForLiveBootstrap } from '../../lib/bootstrap'
+import { ensureCsrfToken, requireCsrfToken } from '../../lib/sessionSecurity'
+import { TASK_SCREEN_GC_TIME_MS, TASK_SCREEN_STALE_TIME_MS } from '../../lib/taskScreenCache'
 import type { RecordedAudio } from '../../lib/microphone'
 import { buildVoiceCaptureError, captureErrorMessage, resolveCaptureId, uniqueCaptureIds, type CaptureErrorState } from './captureModel'
 import { gustNative, iosBuild, type NativeDraft } from '../../lib/ios'
@@ -47,11 +48,28 @@ function asTaskList(data: unknown): ExtractedTask[] {
 }
 
 function useCaptureQueries(reviewCaptureId: string | null, showStaging: boolean, needsGroups: boolean) {
-  const session = useQuery({ queryKey: ['session-status'], queryFn: getSessionStatus, retry: false })
-  const pending = useQuery({ queryKey: ['pending-tasks'], queryFn: listPendingTasks, enabled: !!session.data?.signed_in })
+  const queryClient = useQueryClient()
+  const session = useQuery({
+    queryKey: ['session-status'],
+    queryFn: () => fetchSessionStatusForQuery(queryClient),
+    retry: false,
+  })
+  const pending = useQuery({
+    queryKey: ['pending-tasks'],
+    queryFn: listPendingTasks,
+    enabled: !!session.data?.signed_in,
+    staleTime: TASK_SCREEN_STALE_TIME_MS,
+    gcTime: TASK_SCREEN_GC_TIME_MS,
+  })
   const extracted = useQuery({ queryKey: ['extracted-tasks', reviewCaptureId], queryFn: () => listExtractedTasks(reviewCaptureId!), enabled: !!reviewCaptureId && showStaging })
   // Groups only matter while capture or review UI is on screen; other routes load them lazily themselves.
-  const groups = useQuery({ queryKey: ['groups'], queryFn: listGroups, enabled: !!session.data?.signed_in && needsGroups })
+  const groups = useQuery({
+    queryKey: ['groups'],
+    queryFn: listGroups,
+    enabled: !!session.data?.signed_in && needsGroups,
+    staleTime: TASK_SCREEN_STALE_TIME_MS,
+    gcTime: TASK_SCREEN_GC_TIME_MS,
+  })
   // The shell reads these lists on every screen, so an unexpected payload must not take it down.
   const pendingTasks = asTaskList(pending.data).filter((task) => task.status === 'pending')
   const extractedTasks = asTaskList(extracted.data)
@@ -84,12 +102,13 @@ function useCaptureMutations(
   const text = useMutation({
     mutationFn: async (value: string) => {
       if (iosBuild) {
+        if (!session.data?.csrf_token) await waitForLiveBootstrap()
         const draft = await gustNative.saveText({ text: value, timezone: session.data?.timezone ?? undefined })
         refs.activeDraft.current = draft.id
         refs.attempted.current.add(draft.id)
         return uploadNativeCapture(draft.id)
       }
-      return createTextCapture(value, requireCsrfToken(session.data))
+      return createTextCapture(value, await ensureCsrfToken(session.data, queryClient))
     },
     onSuccess: (response) => {
       beginReview(response)
@@ -223,7 +242,8 @@ export function useCaptureController({ isActive = true }: { isActive?: boolean }
     attempted.current.add(draft.id)
     nativeVoiceRef.current.mutate({ id: draft.id })
   }, [])
-  const native = useNativeRecorder(onNativeSaved, queries.session.data?.signed_in === true, queries.session.data?.timezone)
+  const sessionVerified = queries.session.data?.signed_in === true && (!iosBuild || Boolean(queries.session.data?.csrf_token))
+  const native = useNativeRecorder(onNativeSaved, sessionVerified, queries.session.data?.timezone)
   const recorder = iosBuild ? native : browserRecorder
   const refreshDrafts = native.refresh
   useEffect(() => {

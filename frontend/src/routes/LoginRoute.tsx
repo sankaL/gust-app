@@ -1,9 +1,10 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Navigate, useSearchParams } from 'react-router-dom'
 
 import { PortraitOrientationGuard } from '../components/PortraitOrientationGuard'
 import { SessionRequiredCard } from '../components/SessionRequiredCard'
-import { ApiError, getSessionStatus } from '../lib/api'
+import { ApiError } from '../lib/api'
+import { fetchSessionStatusForQuery } from '../lib/bootstrap'
 import { defaultSignedInPath } from '../lib/device'
 import { EMAIL_NOT_ALLOWED_MESSAGE } from '../lib/sessionPresentation'
 
@@ -30,9 +31,10 @@ function resolveNextPath(nextPath: string | null): string {
 
 export function LoginRoute() {
   const [searchParams] = useSearchParams()
+  const queryClient = useQueryClient()
   const sessionQuery = useQuery({
     queryKey: ['session-status'],
-    queryFn: getSessionStatus,
+    queryFn: () => fetchSessionStatusForQuery(queryClient),
     retry: false,
   })
 
