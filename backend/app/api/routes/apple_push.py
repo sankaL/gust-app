@@ -23,6 +23,7 @@ from app.services.apple_push import (
     remove_installation,
     save_installation,
 )
+from app.services.push_messages import TEST_MESSAGE
 from app.services.task_service import TaskService
 
 router = APIRouter()
@@ -150,7 +151,7 @@ async def test_apple_push(settings: SettingsDep, session: WriteSession) -> None:
     try:
         await push.send(
             installation=installation,
-            body="iPhone notifications are ready.",
+            message=TEST_MESSAGE,
             collapse_id=str(uuid4()),
             expires_at=datetime.now(UTC) + timedelta(minutes=2),
         )

@@ -417,31 +417,23 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
            ["ready_for_review", "completed", "submitted"].contains(status) {
             try recorder.confirm(owner: owner, id: id, capture: capture)
             if status == "ready_for_review" {
-                await notifyCaptureReadyIfBackgrounded(captureId: capture, isVoice: isVoice)
+                await notifyCaptureReadyIfBackgrounded(
+                    captureId: capture, alert: GustCaptureAlert.wording(in: payload), isVoice: isVoice
+                )
             }
         }
         return payload(result)
     }
 
     @MainActor
-    private func notifyCaptureReadyIfBackgrounded(captureId: String, isVoice: Bool) async {
+    private func notifyCaptureReadyIfBackgrounded(captureId: String, alert: [String: String], isVoice: Bool) async {
         guard UIApplication.shared.applicationState == .background else { return }
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         guard UIApplication.shared.applicationState == .background,
               settings.authorizationStatus == .authorized ||
               settings.authorizationStatus == .provisional else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Gust"
-        content.body = isVoice ? "Your recording is ready to review." : "Your capture is ready to review."
-        content.sound = .default
-        content.userInfo = ["capture_id": captureId]
-        let request = UNNotificationRequest(
-            identifier: "gust-capture-\(captureId)",
-            content: content,
-            trigger: nil
-        )
-        try? await center.add(request)
+        try? await center.add(GustCaptureAlert.request(capture: captureId, alert: alert, isVoice: isVoice))
     }
 
     @objc func haptic(_ call: CAPPluginCall) {

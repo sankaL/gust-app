@@ -1,5 +1,10 @@
 # Decisions Made
 
+## 2026-12-27 13:31 EST
+
+- **iPhone alerts carry a short and a long version in one standard alert:** The title, subtitle, and first body lines are the short version, and iOS shows the full body when the alert is held. This was chosen over a Notification Content Extension, which would add a second signed target to maintain and only work after an app update. All wording lives in `push_messages.py`, including the on-device "ready to review" alert, whose text the server returns in the iPhone capture response as `alert`. Bodies are cut at whole lines to stay inside Apple's 4,096-byte payload limit.
+- **`show_task_title` now covers all task details:** The switch is relabelled "Show task details in notifications" and its column name is unchanged, so no migration is needed. On, it sends notes, checklist items, recurrence, and group names through Apple as well as titles. Off (still the default), alerts improve only by adding times and counts.
+
 ## 2026-12-18 14:38 EST
 
 - **Fixed iOS recording finalization bug (`GustRecorder.swift`):** `GustRecorder.start()` computed `activeFolder` via `URL.appendingPathComponent(_:)` *before* creating the directory on disk (`hasDirectoryPath == false`), whereas `stopForFinalization()` computed `folder` *after* the directory existed (`hasDirectoryPath == true`, trailing slash). In Swift `Foundation.URL`, those two URLs are not equal, so `guard folder == activeFolder` threw `signInRequired` before `interrupt()` could stop `AVAudioEngine`, leaving the mic running and hiding the active draft from `Saved recordings`. Fixed by passing `isDirectory: true` consistently in `directory(_:_:)`, checking explicit `activeOwner == owner` in `stopForFinalization()`, closing `AVAudioFile` explicitly on iOS 18+, and reconciling `recordingState()` on stop error in `useNativeRecorder.ts`.

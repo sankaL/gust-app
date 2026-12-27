@@ -30,6 +30,7 @@ from app.core.security import ACCESS_TOKEN_COOKIE
 from app.db.engine import connection_scope
 from app.db.repositories import delete_expired_captures, ensure_inbox_group, upsert_user
 from app.db.schema import captures, extracted_tasks, groups, reminders, tasks
+from app.services.apple_push import save_installation
 from app.services.auth import AuthenticatedIdentity
 from app.services.extraction import ExtractionProviderAccountError, ExtractorMalformedResponseError
 from app.services.staging import ApproveResult, StagingService
@@ -1849,6 +1850,20 @@ def test_ios_capture_replays_one_review_after_response_loss(
     replay = client.post("/captures/voice", data=fields, files=files, headers=headers)
     assert replay.json() == first.json()
     assert transcription.call_count == extraction.call_count == 1
+    # No connected iPhone means no permission to name tasks in the alert.
+    assert first.json()["alert"] == {
+        "title": "1 task ready to review",
+        "body": "Open Gust to review and save.",
+        "subtitle": None,
+    }
+    with connection_scope(app.state.settings.database_url) as connection:
+        save_installation(
+            connection,
+            str(connection.scalar(sa.select(captures.c.user_id))),
+            values={"token": "encrypted", "environment": "development", "show_task_title": True},
+        )
+    detailed = client.post("/captures/voice", data=fields, files=files, headers=headers)
+    assert detailed.json()["alert"]["body"] == "• Send the estimate (Inbox)"
     assert (
         extraction.requests[0].current_local_date
         == recorded.astimezone(ZoneInfo("America/Toronto")).date()

@@ -24,6 +24,7 @@ from app.db.repositories import (
     delete_expired_captures,
     fail_claimed_reminder,
     get_digest_dispatch,
+    get_group,
     get_notification_preferences,
     get_reminder_by_id,
     get_task,
@@ -33,6 +34,7 @@ from app.db.repositories import (
     list_open_tasks_due_on_date,
     list_open_tasks_overdue_before_date,
     list_open_tasks_without_due_date,
+    list_subtasks,
     list_users,
     mark_reminder_sent,
     requeue_claimed_reminder,
@@ -40,6 +42,7 @@ from app.db.repositories import (
     upsert_digest_dispatch,
 )
 from app.db.schema import digest_dispatches
+from app.services import push_messages
 from app.services.agent_access import AgentAccessService
 from app.services.apple_push import ApplePush, ApplePushError, get_installation, remove_installation
 from app.services.digest_email import Section, render, summarize
@@ -590,8 +593,7 @@ class ReminderWorkerService:
         if previous and (previous.status != "failed" or previous.last_error_code != "retryable"):
             return "skipped"
         key = self._dispatch_key(mode, user, period, "apple")
-        count = sum(len(section.tasks) for section in sections)
-        if count == 0:
+        if not any(section.tasks for section in sections):
             await run_blocking(
                 self._save_ios_dispatch,
                 mode,
@@ -603,11 +605,15 @@ class ReminderWorkerService:
                 status="skipped_empty",
             )
             return "skipped"
-        heading = "Daily brief" if mode == "daily" else "Weekly summary"
         try:
             provider_id = await apple.send(
                 installation=installation,
-                body=f"{heading} · {count} {'task' if count == 1 else 'tasks'}",
+                message=push_messages.digest(
+                    mode,
+                    sections,
+                    today=now.astimezone(DIGEST_TIMEZONE).date(),
+                    show_details=installation.show_task_title,
+                ),
                 collapse_id=hashlib.sha256(key.encode()).hexdigest(),
                 expires_at=now + timedelta(minutes=30),
             )
@@ -725,11 +731,11 @@ class ReminderWorkerService:
         with internal_job_connection_scope(self.settings.database_url) as connection:
             current = get_reminder_by_id(connection, reminder_id=reminder.id)
             if current is None or current.claim_token != claim or current.status != "claimed":
-                return "already_handled", None, None, None
+                return "already_handled", None, None, None, None
             installation = get_installation(connection, reminder.user_id)
             if installation is None:
                 cancel_claimed_reminder(connection, reminder_id=reminder.id, claim_token=claim)
-                return "skipped", None, None, None
+                return "skipped", None, None, None, None
             task = get_task(connection, user_id=reminder.user_id, task_id=reminder.task_id)
             user = get_user(connection, reminder.user_id)
             reminder_at = None
@@ -753,8 +759,17 @@ class ReminderWorkerService:
                 )
             ):
                 cancel_claimed_reminder(connection, reminder_id=reminder.id, claim_token=claim)
-                return "skipped", None, None, None
-            return "send", installation, task, reminder_at
+                return "skipped", None, None, None, None
+            group = get_group(connection, user_id=user.id, group_id=task.group_id)
+            message = push_messages.task_reminder(
+                task,
+                group_name=group.name if group else None,
+                subtasks=list_subtasks(connection, user_id=user.id, task_id=task.id),
+                now=now,
+                timezone=user.timezone,
+                show_details=installation.show_task_title,
+            )
+            return "send", installation, task, reminder_at, message
 
     def _finish_apple_task_error_sync(
         self, reminder, installation, claim: str, now: datetime, exc: ApplePushError
@@ -792,7 +807,7 @@ class ReminderWorkerService:
         self, push, reminder, now, summary, *, client: httpx.AsyncClient | None = None
     ) -> bool:
         claim = reminder.claim_token or ""
-        state, installation, task, reminder_at = await run_blocking(
+        state, installation, task, reminder_at, message = await run_blocking(
             self._prepare_apple_task_sync, reminder, claim, now
         )
         if state == "no_installation":
@@ -805,9 +820,7 @@ class ReminderWorkerService:
         try:
             accepted_id = await push.send(
                 installation=installation,
-                body=task.title[:180]
-                if installation.show_task_title
-                else "You have a task reminder.",
+                message=message,
                 collapse_id=reminder.id,
                 expires_at=min(
                     reminder_at or now + timedelta(minutes=30),

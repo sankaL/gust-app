@@ -128,7 +128,7 @@ export function AppleNotificationSettings({ csrf, time, onTime }: {
         onChange={(daily_alerts) => save.mutate({ daily_alerts })} />
       <Switch label="Weekly summary" checked={query.data.weekly_alerts} disabled={!controlsEnabled}
         onChange={(weekly_alerts) => save.mutate({ weekly_alerts })} />
-      <Switch label="Show task titles on the Lock Screen" checked={query.data.show_task_title} disabled={!controlsEnabled}
+      <Switch label="Show task details in notifications" checked={query.data.show_task_title} disabled={!controlsEnabled}
         onChange={(show_task_title) => save.mutate({ show_task_title })} />
       <label className="flex min-h-[3.25rem] items-center justify-between gap-4 rounded-card bg-surface-container-high px-4 py-2.5 font-body text-sm font-medium text-on-surface ring-1 ring-inset ring-outline/50">
         <span>Date-only reminder time</span>

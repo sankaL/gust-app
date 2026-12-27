@@ -435,9 +435,9 @@ One active iPhone APNs binding per user, storing the encrypted device token, sig
 | `token` | `text` | No | Fernet-encrypted APNs hex device token; never returned by application APIs. |
 | `environment` | `varchar(12)` | No | `development` (APNs sandbox) or `production`. |
 | `task_alerts` | `boolean` | No | Defaults to `false`. Enables per-task APNs reminders. |
-| `daily_alerts` | `boolean` | No | Defaults to `false`. Enables daily APNs count alert. |
-| `weekly_alerts` | `boolean` | No | Defaults to `false`. Enables weekly APNs count alert. |
-| `show_task_title` | `boolean` | No | Defaults to `false`. Private lock-screen text by default; optionally includes task title. |
+| `daily_alerts` | `boolean` | No | Defaults to `false`. Enables daily APNs brief. |
+| `weekly_alerts` | `boolean` | No | Defaults to `false`. Enables weekly APNs summary. |
+| `show_task_title` | `boolean` | No | Defaults to `false`. When `false`, alerts carry only times and counts. When `true`, they include task titles, notes, checklist items, recurrence, and group names. |
 
 Constraints and invariants:
 

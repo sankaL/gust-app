@@ -55,6 +55,7 @@ from app.db.repositories import (
     list_groups_with_recent_tasks,
     update_capture,
 )
+from app.services.apple_push import get_installation
 from app.services.extraction import (
     ClaudeExtractionService,
     ExtractionProviderAccountError,
@@ -87,6 +88,7 @@ from app.services.openrouter_models import (
     OpenRouterChatExtractionService,
     categorize,
 )
+from app.services.push_messages import PushMessage, capture_ready
 from app.services.staging import StagingService
 from app.services.task_rules import (
     RecurrenceInput,
@@ -137,6 +139,8 @@ class ReviewCaptureResult:
     status: str
     transcript_text: str
     extracted_tasks: list[ExtractedTaskRecord] = field(default_factory=list)
+    # Wording for the alert the iPhone app shows when the capture finishes in the background.
+    alert: PushMessage | None = None
 
 
 @dataclass
@@ -400,8 +404,11 @@ class CaptureService:
                     or proposals
                     or capture.status in {"completed", "submitted"}
                 ):
+                    alert = None
+                    if capture.status == "ready_for_review":
+                        alert = await self._capture_alert(user_id, proposals, timezone)
                     return ReviewCaptureResult(
-                        capture.id, capture.status, capture.transcript_text or "", proposals
+                        capture.id, capture.status, capture.transcript_text or "", proposals, alert
                     )
                 if not retry_failed and capture.status in {
                     "transcription_failed",
@@ -594,7 +601,8 @@ class CaptureService:
             user_timezone_override=timezone,
         )
         await self._finish_ios_capture(capture)
-        return ReviewCaptureResult(capture.id, "ready_for_review", transcript, staged)
+        alert = await self._capture_alert(user_id, staged, timezone)
+        return ReviewCaptureResult(capture.id, "ready_for_review", transcript, staged, alert)
 
     async def _transcribe_openrouter_scribe(self, audio: bytes) -> TranscriptionResult:
         if isinstance(self.transcription_service, OpenRouterTranscriptionService):
@@ -665,6 +673,19 @@ class CaptureService:
                 status="ready_for_review",
                 processing_finished=True,
             )
+
+    @blocking
+    def _capture_alert(
+        self, user_id: str, proposals: list[ExtractedTaskRecord], timezone: str
+    ) -> PushMessage:
+        with user_connection_scope(self.settings.database_url, user_id=user_id) as connection:
+            installation = get_installation(connection, user_id)
+        return capture_ready(
+            proposals,
+            timezone=timezone,
+            now=datetime.now(UTC),
+            show_details=bool(installation and installation.show_task_title),
+        )
 
     async def create_text_capture(self, *, user_id: str, text: str) -> ReviewCaptureResult:
         normalized = self._normalize_transcript_text(text)

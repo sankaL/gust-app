@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -87,6 +88,12 @@ class ExtractedTaskResponse(BaseModel):
     updated_at: str
 
 
+class CaptureAlertResponse(BaseModel):
+    title: str
+    body: str
+    subtitle: str | None = None
+
+
 class CaptureReviewResponse(BaseModel):
     capture_id: str
     status: str
@@ -94,6 +101,8 @@ class CaptureReviewResponse(BaseModel):
     # Pending staged tasks from auto-extraction, so the client can render review without a
     # second round trip.
     extracted_tasks: list[ExtractedTaskResponse] = Field(default_factory=list)
+    # Local notification wording for the iPhone app. Null for every other client.
+    alert: CaptureAlertResponse | None = None
 
 
 class SkippedCaptureItemResponse(BaseModel):
@@ -246,6 +255,7 @@ def _build_review_response(result: ReviewCaptureResult) -> CaptureReviewResponse
         status=result.status,
         transcript_text=result.transcript_text,
         extracted_tasks=[_build_extracted_task_response(task) for task in result.extracted_tasks],
+        alert=CaptureAlertResponse(**asdict(result.alert)) if result.alert else None,
     )
 
 

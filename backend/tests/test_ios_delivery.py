@@ -22,6 +22,7 @@ from app.services.auth import AuthenticatedIdentity
 from app.services.digest_email import Section, render, summarize
 from app.services.extraction_models import ExtractedTaskCandidate, ExtractorPayload
 from app.services.openrouter_models import categorize
+from app.services.push_messages import PushMessage
 from app.services.reminders import eligible_digests
 
 
@@ -77,7 +78,7 @@ async def test_apple_push_uses_sandbox_and_bounded_expiration():
     with pytest.raises(ApplePushError) as result:
         await push.send(
             installation=installation,
-            body="You have a task reminder.",
+            message=PushMessage("Task reminder", "Due today"),
             collapse_id="reminder-id",
             expires_at=datetime.now(UTC) + timedelta(minutes=2),
             task_id="opaque-task",

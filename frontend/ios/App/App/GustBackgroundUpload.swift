@@ -1,6 +1,24 @@
 import Foundation
 import UserNotifications
 
+/// Builds the "ready to review" alert. The server words it so the task details setting applies,
+/// and iOS shows the full body when the alert is held.
+enum GustCaptureAlert {
+    static func wording(in payload: [String: Any]) -> [String: String] {
+        (payload["alert"] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
+    }
+
+    static func request(capture: String, alert: [String: String], isVoice: Bool) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = alert["title"] ?? (isVoice ? "Recording ready to review" : "Capture ready to review")
+        content.subtitle = alert["subtitle"] ?? ""
+        content.body = alert["body"] ?? "Open Gust to review and save."
+        content.sound = .default
+        content.userInfo = ["capture_id": capture]
+        return UNNotificationRequest(identifier: "gust-capture-\(capture)", content: content, trigger: nil)
+    }
+}
+
 /// Owns file-backed uploads when UIKit suspends the app. Gust's server receipt reconciles
 /// transfers that finish while no WebView is attached.
 final class GustBackgroundUpload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -166,6 +184,7 @@ final class GustBackgroundUpload: NSObject, URLSessionDataDelegate, @unchecked S
         guard parts.count == 2,
               let owner = UUID(uuidString: String(parts[0])),
               let draftId = UUID(uuidString: String(parts[1])) else { return }
+        let alert = GustCaptureAlert.wording(in: payload)
         beginPostWork()
         Task {
             defer { self.endPostWork() }
@@ -176,17 +195,7 @@ final class GustBackgroundUpload: NSObject, URLSessionDataDelegate, @unchecked S
                 let settings = await center.notificationSettings()
                 guard settings.authorizationStatus == .authorized ||
                       settings.authorizationStatus == .provisional else { return }
-                let content = UNMutableNotificationContent()
-                content.title = "Gust"
-                content.body = "Your recording is ready to review."
-                content.sound = .default
-                content.userInfo = ["capture_id": capture]
-                let request = UNNotificationRequest(
-                    identifier: "gust-capture-\(capture)",
-                    content: content,
-                    trigger: nil
-                )
-                try? await center.add(request)
+                try? await center.add(GustCaptureAlert.request(capture: capture, alert: alert, isVoice: true))
             }
         }
     }

@@ -20,6 +20,7 @@ from sqlalchemy.engine import Connection
 from app.core.errors import InvalidConfigurationError
 from app.core.settings import Settings
 from app.db.schema import apple_installations
+from app.services.push_messages import PushMessage
 
 logger = logging.getLogger("gust.api")
 PUSH_PREFERENCES = ("task_alerts", "daily_alerts", "weekly_alerts", "show_task_title")
@@ -144,7 +145,7 @@ class ApplePush:
         self,
         *,
         installation: Any,
-        body: str,
+        message: PushMessage,
         collapse_id: str,
         expires_at: datetime,
         task_id: str | None = None,
@@ -178,9 +179,7 @@ class ApplePush:
                 },
             )
             raise ApplePushError("apple_push_invalid_config") from None
-        payload: dict[str, object] = {
-            "aps": {"alert": {"title": "Gust", "body": body}, "sound": "default"}
-        }
+        payload: dict[str, object] = {"aps": {"alert": message.alert(), "sound": "default"}}
         if task_id is not None:
             payload["task_id"] = task_id
         headers = {
