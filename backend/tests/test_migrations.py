@@ -586,3 +586,42 @@ def test_phase21_migration_adds_ios_tables_with_forced_rls_and_actor_policies() 
         "TO gust_app_runtime" in sql
         for sql in executed_sql
     )
+
+
+def test_phase22_migration_is_additive_and_nullable() -> None:
+    migration_path = (
+        Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0022_voice_settings.py"
+    )
+    spec = importlib.util.spec_from_file_location("voice_settings_migration", migration_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class _Dialect:
+        name = "postgresql"
+
+    class _Bind:
+        dialect = _Dialect()
+
+    executed_sql: list[str] = []
+    added: dict[str, list[str]] = {}
+    module.op.get_bind = lambda: _Bind()
+    module.op.execute = lambda statement: executed_sql.append(statement)
+
+    def add_column(table, column, schema=None) -> None:
+        assert schema == "public"
+        # The previous release keeps writing rows while this rolls out.
+        assert column.nullable
+        assert column.server_default is None
+        assert column.name in metadata.tables[table].c
+        added.setdefault(table, []).append(column.name)
+
+    module.op.add_column = add_column
+    module.upgrade()
+
+    assert module.revision == "0022_voice_settings"
+    assert module.down_revision == "0021_ios_capture_delivery"
+    assert executed_sql == ["SET LOCAL lock_timeout = '5s'"]
+    assert added["ai_preferences"] == ["voice_settings"]
+    assert len(added["captures"]) == 5

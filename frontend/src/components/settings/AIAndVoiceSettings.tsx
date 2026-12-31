@@ -6,10 +6,11 @@ import { ApiError, getAISettings, saveAISettings, type AISelection } from '../..
 import { gustNative, iosBuild } from '../../lib/ios'
 import { Button } from '../Button'
 import { useNotifications } from '../Notifications'
-import { SettingsCard } from './SettingsCard'
+import { SelectRow, SettingsCard } from './SettingsCard'
+import { VoiceSettings } from './VoiceSettings'
 
 const labels: Record<keyof AISelection, string> = {
-  dictation: 'Dictation',
+  dictation: 'Cloud dictation',
   extraction: 'Task extraction',
   categorization: 'Group assignment',
   email_summary: 'Email summary',
@@ -34,7 +35,7 @@ function formatStorage(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export function AIAndVoiceSettings({ csrf }: { csrf?: string | null }) {
+export function AIAndVoiceSettings({ csrf, owner }: { csrf?: string | null; owner?: string | null }) {
   const queryClient = useQueryClient()
   const { notifyError, notifySuccess } = useNotifications()
   const query = useQuery({ queryKey: ['ai-settings'], queryFn: getAISettings })
@@ -60,7 +61,9 @@ export function AIAndVoiceSettings({ csrf }: { csrf?: string | null }) {
 
   return (
     <SettingsCard icon={Mic} title="AI & Voice">
-      <p className="text-sm text-on-surface-variant">Gust saves audio on this iPhone, then sends it for transcription. Direct ElevenLabs Scribe v3 automatically falls back to OpenRouter Scribe v2 if monthly credits run out.</p>
+      <p className="text-sm text-on-surface-variant">{iosBuild
+        ? 'Gust saves each recording on this iPhone first. Cloud speech then sends the audio to the dictation model below.'
+        : 'Cloud speech sends each recording to the dictation model below.'}</p>
       {query.isLoading ? <div className="skeleton-shimmer h-28 rounded-card" aria-busy="true" /> : null}
       {query.isError ? (
         <div className="space-y-2">
@@ -82,15 +85,13 @@ export function AIAndVoiceSettings({ csrf }: { csrf?: string | null }) {
           }
           save.mutate(normalized)
         }
-        return <label key={job} className="flex min-h-12 items-center justify-between gap-3 rounded-card bg-surface-container-high px-3 text-sm">
-          <span>{labels[job]}</span>
-          <select className="min-w-0 max-w-[60%] bg-transparent text-right text-primary" value={selected}
-            disabled={!csrf || save.isPending} onChange={(event) => updateSelection(event.target.value)}>
-            {!choices.includes(selected) ? <option value={selected} disabled>{models[selected] ?? selected} · unavailable</option> : null}
-            {choices.map((choice) => <option key={choice} value={choice}>{models[choice] ?? choice}</option>)}
-          </select>
-        </label>
+        return <SelectRow key={job} label={labels[job]} value={selected} disabled={!csrf || save.isPending} onChange={updateSelection}
+          options={[
+            ...(choices.includes(selected) ? [] : [{ value: selected, label: `${models[selected] ?? selected} · unavailable`, disabled: true }]),
+            ...choices.map((choice) => ({ value: choice, label: models[choice] ?? choice })),
+          ]} />
       }) : null}
+      <VoiceSettings csrf={csrf} owner={owner} />
       {storage ? (
         <div className="flex min-h-11 items-center justify-between gap-3 rounded-card bg-surface-container-high px-3 text-sm">
           <span className="text-on-surface-variant">Unresolved local drafts</span>

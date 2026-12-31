@@ -214,6 +214,11 @@ captures = sa.Table(
     sa.Column("transcript_edited_text", sa.Text(), nullable=True),
     sa.Column("transcription_provider", sa.Text(), nullable=True),
     sa.Column("transcription_latency_ms", sa.Integer(), nullable=True),
+    sa.Column("transcription_model", sa.Text(), nullable=True),
+    sa.Column("transcription_fallback_reason", sa.Text(), nullable=True),
+    sa.Column("transcription_request_count", sa.SmallInteger(), nullable=True),
+    sa.Column("transcription_cost_usd", sa.Float(), nullable=True),
+    sa.Column("audio_duration_ms", sa.Integer(), nullable=True),
     sa.Column("extraction_attempt_count", sa.SmallInteger(), nullable=False, server_default="0"),
     sa.Column("tasks_created_count", sa.Integer(), nullable=False, server_default="0"),
     sa.Column("tasks_skipped_count", sa.Integer(), nullable=False, server_default="0"),
@@ -515,6 +520,7 @@ ai_preferences = sa.Table(
         primary_key=True,
     ),
     sa.Column("selection", sa.JSON(), nullable=False),
+    sa.Column("voice_settings", sa.JSON(), nullable=True),
 )
 
 apple_installations = sa.Table(

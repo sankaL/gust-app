@@ -307,8 +307,13 @@ Bounded-retention record of capture attempts and transcript review state.
 | `source_text` | `text` | Yes | Original manual text capture when input type is text. Plain text, max 20,000 chars. |
 | `transcript_text` | `text` | Yes | Current transcript shown for review. Plain text, max 20,000 chars. |
 | `transcript_edited_text` | `text` | Yes | User-edited transcript snapshot if submitted. Plain text, max 20,000 chars. |
-| `transcription_provider` | `text` | Yes | Transcription provider name, for example `openrouter` or `elevenlabs` (historical rows may contain `assemblyai` or `mistral`). |
+| `transcription_provider` | `text` | Yes | Transcription provider name, for example `openrouter` or `elevenlabs` (historical rows may contain `assemblyai` or `mistral`). On-device recordings store `apple_speech` or `tinyasr` with `input_type = 'voice'`. |
 | `transcription_latency_ms` | `integer` | Yes | Optional provider latency metric. |
+| `transcription_model` | `text` | Yes | Cloud model that produced the transcript. Null for typed and on-device captures. |
+| `transcription_fallback_reason` | `text` | Yes | Why the backup provider was used. Only `quota_exceeded` today. |
+| `transcription_request_count` | `smallint` | Yes | Paid transcription requests made for this capture (2 after a fallback). Null when none were made. |
+| `transcription_cost_usd` | `double precision` | Yes | Estimated provider cost from reported duration or usage. Never an invoice amount. |
+| `audio_duration_ms` | `integer` | Yes | Audio length reported by the provider. |
 | `extraction_attempt_count` | `smallint` | No | Defaults to `0`. |
 | `tasks_created_count` | `integer` | No | Defaults to `0`. |
 | `tasks_skipped_count` | `integer` | No | Defaults to `0`. |
@@ -419,6 +424,7 @@ One user-scoped row stores allowlisted AI and voice model selections per job (`d
 |---|---|---|---|
 | `user_id` | `uuid` | No | Primary key and foreign key to `users.id`, with cascade delete. |
 | `selection` | `jsonb` | No | Validated provider/model key mapping per job. |
+| `voice_settings` | `json` | Yes | `cloud_fallback`, `personalized_vocabulary`, and up to 40 `saved_terms`. Null means the defaults (both on, no saved words). Device engine choices are never stored here. |
 
 Constraints and invariants:
 

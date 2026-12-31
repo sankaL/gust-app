@@ -11,7 +11,9 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
         "request", "bootstrap", "awaitBootstrap", "saveSnapshot", "setTheme",
         "record", "stop", "interrupt", "recordingState", "drafts", "useDraft",
         "takePushTask", "saveText", "upload", "discard", "play", "shareDraft", "unlock",
-        "openSettings", "enablePush", "pushState", "haptic"
+        "openSettings", "enablePush", "pushState", "haptic",
+        "voiceState", "setVoiceConfig", "downloadVoice", "cancelVoiceDownload", "removeVoice",
+        "transcribe", "switchToCloud"
     ].compactMap { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
 
     private let transport = GustTransport.shared
@@ -20,6 +22,7 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
     private var recorderPending: Task<Void, Never>?
     private var authorizedOwner: UUID?
     private var polling: Timer?
+    private var transcribing: [UUID: Task<GustRecorder.Draft, Error>] = [:]
     private var observers: [NSObjectProtocol] = []
 
     override func load() {
@@ -83,6 +86,10 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
                     try Task.checkCancellation()
                     call.resolve(try await operation())
                 } catch {
+                    if let speech = error as? GustSpeechError {
+                        call.reject(speech.localizedDescription, speech.rawValue)
+                        return
+                    }
                     let message = (error as? GustNativeError)?.errorDescription ??
                         (error is URLError ? "Gust could not reach the server." : "Gust could not complete this action.")
                     call.reject(message)
@@ -134,10 +141,17 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             self.polling?.invalidate()
             self.recorder.stopPlayback()
             try? self.recorder.interrupt()
-            self.authorizedOwner = nil
-            GustPush.task = nil
-            GustPush.openReview = false
+            self.endAuthorizedSession()
         }
+    }
+
+    @MainActor
+    private func endAuthorizedSession() {
+        // Vocabulary can hold group names, so it leaves with the session. The engine choice stays.
+        if let owner = authorizedOwner { try? GustVoiceConfig.forgetHints(owner: owner) }
+        authorizedOwner = nil
+        GustPush.task = nil
+        GustPush.openReview = false
     }
 
     @objc func bootstrap(_ call: CAPPluginCall) {
@@ -196,9 +210,7 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
                 self.polling?.invalidate()
                 try? self.recorder.interrupt()
                 self.recorder.stopPlayback()
-                self.authorizedOwner = nil
-                GustPush.task = nil
-                GustPush.openReview = false
+                self.endAuthorizedSession()
             }
             let response = try await self.transport.send(path: path, method: method, json: call.getString("body"))
             self.syncAuthorizedOwnerAfterAuthResponse(path: path, status: response.status)
@@ -242,8 +254,10 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             let currentOwner = try self.owner()
             guard currentOwner == owner else { throw GustNativeError.signInRequired }
             if self.recorder.active != nil { return ["recording": true] }
-            _ = try self.recorder.start(owner: currentOwner, timezone: call.getString("timezone") ?? TimeZone.current.identifier) {
-                [weak self] in
+            _ = try self.recorder.start(
+                owner: currentOwner, timezone: call.getString("timezone") ?? TimeZone.current.identifier,
+                engine: GustVoiceConfig.load(owner: currentOwner).engine
+            ) { [weak self] in
                 self?.scheduleInterrupt()
             }
             self.polling?.invalidate()
@@ -311,6 +325,9 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             "recordedAt": ISO8601DateFormatter().string(from: draft.recordedAt)
         ]
         result["kind"] = draft.text == nil ? "voice" : "text"
+        if draft.text == nil { result["engine"] = draft.speechEngine.rawValue }
+        if let transcript = draft.transcript { result["transcript"] = transcript }
+        if draft.mayHaveReachedServer { result["uploadStarted"] = true }
         if let capture = draft.captureId { result["captureId"] = capture }
         return result
     }
@@ -419,15 +436,24 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             let id = try self.draftId(call)
             let retryFailed = call.getBool("retryFailed") == true
             let draft = try self.recorder.load(owner: owner, id: id)
-            if let text = draft.text {
-                let fields: [String: Any] = [
+            if draft.text == nil, draft.speechEngine.isLocal, draft.transcript == nil {
+                // Fail closed: audio recorded for on-device speech is never uploaded here.
+                throw GustSpeechError.needsTranscript
+            }
+            if let text = draft.text ?? draft.transcript {
+                var fields: [String: Any] = [
                     "text": text, "client_capture_id": id.uuidString.lowercased(),
                     "recorded_at": ISO8601DateFormatter().string(from: draft.recordedAt),
                     "recorded_timezone": draft.timezone, "retry_failed": retryFailed
                 ]
+                if draft.text == nil { fields["local_engine"] = draft.speechEngine.rawValue }
                 let json = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
-                let response = try await self.transport.send(path: "/captures/text", method: "POST", json: json)
-                return try await self.confirmUpload(response, owner: owner, id: id, isVoice: false)
+                let background = GustBackgroundTime(name: "Gust capture")
+                defer { background.end() }
+                let response = try await self.sendTracked(draft, owner: owner) {
+                    try await self.transport.send(path: "/captures/text", method: "POST", json: json)
+                }
+                return try await self.confirmUpload(response, owner: owner, id: id, isVoice: draft.text == nil)
             }
             let transferKey = "\(owner.uuidString):\(id.uuidString)"
             try await GustBackgroundUpload.shared.reserve(key: transferKey)
@@ -454,12 +480,154 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             }.value
             GustBackgroundUpload.shared.beginPostWork()
             defer { GustBackgroundUpload.shared.endPostWork() }
-            let result = try await self.transport.send(
-                path: "/captures/voice", method: "POST", file: form,
-                contentType: "multipart/form-data; boundary=\(boundary)",
-                transferKey: transferKey
-            )
+            let result = try await self.sendTracked(draft, owner: owner) {
+                try await self.transport.send(
+                    path: "/captures/voice", method: "POST", file: form,
+                    contentType: "multipart/form-data; boundary=\(boundary)",
+                    transferKey: transferKey
+                )
+            }
             return try await self.confirmUpload(result, owner: owner, id: id, isVoice: true)
+        }
+    }
+
+    /// Marks the draft before its request leaves, so a restart retries the same payload under the same
+    /// ID. Only errors that prove no connection was made undo a first attempt's mark.
+    @MainActor
+    private func sendTracked(_ draft: GustRecorder.Draft, owner: UUID,
+                             _ request: () async throws -> GustResponse) async throws -> GustResponse {
+        try recorder.markUploadStarted(owner: owner, id: draft.id)
+        do {
+            return try await request()
+        } catch let error as URLError where !draft.mayHaveReachedServer && [
+            .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed
+        ].contains(error.code) {
+            try recorder.markUploadStarted(owner: owner, id: draft.id, false)
+            throw error
+        }
+    }
+
+    private func speechEngine(_ call: CAPPluginCall, _ key: String = "engine") throws -> GustSpeechEngine {
+        guard let value = call.getString(key), let engine = GustSpeechEngine(rawValue: value) else {
+            throw GustNativeError.invalidRequest
+        }
+        return engine
+    }
+
+    @MainActor
+    private func describeVoice(owner: UUID) async -> JSObject {
+        let config = GustVoiceConfig.load(owner: owner)
+        var result: JSObject = [
+            "engine": config.engine.rawValue,
+            "apple_speech": await GustSpeech.state(of: .apple).rawValue,
+            "tinyasr": await GustSpeech.state(of: .tiny).rawValue
+        ]
+        if let fallback = config.offlineFallback { result["offlineFallback"] = fallback.rawValue }
+        return result
+    }
+
+    @objc func voiceState(_ call: CAPPluginCall) {
+        respond(call) { await self.describeVoice(owner: try self.owner()) }
+    }
+
+    @objc func setVoiceConfig(_ call: CAPPluginCall) {
+        respond(call) {
+            let owner = try self.owner()
+            var config = GustVoiceConfig.load(owner: owner)
+            if call.getString("engine") != nil {
+                let engine = try self.speechEngine(call)
+                if engine.isLocal, engine != config.engine, await GustSpeech.state(of: engine) != .ready {
+                    throw GustSpeechError.notInstalled
+                }
+                config.engine = engine
+            }
+            if let fallback = call.getString("offlineFallback") {
+                if fallback == "none" {
+                    config.offlineFallback = nil
+                } else {
+                    let engine = try self.speechEngine(call, "offlineFallback")
+                    guard engine.isLocal else { throw GustNativeError.invalidRequest }
+                    guard await GustSpeech.state(of: engine) == .ready else { throw GustSpeechError.notInstalled }
+                    config.offlineFallback = engine
+                }
+            }
+            if let hints = call.getArray("hints") as? [String] { config.hints = GustSpeech.bounded(hints) }
+            guard try self.owner() == owner else { throw GustNativeError.signInRequired }
+            try config.save(owner: owner)
+            return await self.describeVoice(owner: owner)
+        }
+    }
+
+    @objc func downloadVoice(_ call: CAPPluginCall) {
+        respond(call) {
+            let owner = try self.owner()
+            let engine = try self.speechEngine(call)
+            let meter = GustProgressMeter()
+            try await GustSpeech.install(engine) { value in
+                guard let percent = meter.step(value) else { return }
+                DispatchQueue.main.async {
+                    self.notifyListeners("voiceDownload", data: ["engine": engine.rawValue, "percent": percent])
+                }
+            }
+            return await self.describeVoice(owner: owner)
+        }
+    }
+
+    @objc func cancelVoiceDownload(_ call: CAPPluginCall) {
+        respond(call) {
+            _ = try self.owner()
+            GustSpeechPack.shared.cancel()
+            return [:]
+        }
+    }
+
+    /// Apple manages its own speech files; only the TinyASR download is Gust's to delete.
+    @objc func removeVoice(_ call: CAPPluginCall) {
+        respond(call) {
+            let owner = try self.owner()
+            try GustSpeechPack.shared.remove()
+            return await self.describeVoice(owner: owner)
+        }
+    }
+
+    /// Turns one saved recording into text on this iPhone. Repeated taps join the same work, and the
+    /// recording is untouched whatever happens.
+    @objc func transcribe(_ call: CAPPluginCall) {
+        respond(call) {
+            let owner = try self.owner()
+            let id = try self.draftId(call)
+            guard self.recorder.active?.id != id else { throw GustNativeError.recording }
+            let requested = call.getString("engine") == nil ? nil : try self.speechEngine(call)
+            if let running = self.transcribing[id] { return self.describe(try await running.value) }
+            let recorder = self.recorder
+            let config = GustVoiceConfig.load(owner: owner)
+            let work = Task.detached(priority: .userInitiated) {
+                let saved = try recorder.load(owner: owner, id: id)
+                let engine = requested ?? saved.speechEngine
+                let draft = try recorder.useLocal(owner: owner, id: id, engine: engine)
+                if draft.transcript != nil { return draft }
+                let text = try await GustSpeech.transcribe(
+                    recorder.recording(owner: owner, id: id), engine: engine, hints: config.hints ?? []
+                )
+                return try recorder.saveTranscript(owner: owner, id: id, text: text, engine: engine)
+            }
+            self.transcribing[id] = work
+            let background = GustBackgroundTime(name: "Gust transcription")
+            defer {
+                self.transcribing[id] = nil
+                background.end()
+            }
+            let draft = try await work.value
+            guard try self.owner() == owner else { throw GustNativeError.signInRequired }
+            return self.describe(draft)
+        }
+    }
+
+    @objc func switchToCloud(_ call: CAPPluginCall) {
+        respond(call) {
+            let id = try self.draftId(call)
+            guard self.transcribing[id] == nil else { throw GustNativeError.transferPending }
+            return self.describe(try self.recorder.useCloud(owner: self.owner(), id: id))
         }
     }
 
@@ -557,6 +725,39 @@ final class GustPlugin: CAPPlugin, CAPBridgedPlugin, @unchecked Sendable {
             response["environment"] = Bundle.main.object(forInfoDictionaryKey: "GustPushEnvironment") as? String
                 ?? "development"
             return response
+        }
+    }
+}
+
+/// Asks iOS for a little extra time so a capture finishes when the app is left mid-way.
+@MainActor
+private final class GustBackgroundTime {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+
+    init(name: String) {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            MainActor.assumeIsolated { self?.end() }
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
+    }
+}
+
+/// Turns frequent download callbacks into whole-percent steps.
+private final class GustProgressMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = -1
+
+    func step(_ value: Double) -> Int? {
+        let percent = Int((min(1, max(0, value)) * 100).rounded(.down))
+        return lock.withLock {
+            guard percent > last else { return nil }
+            last = percent
+            return percent
         }
     }
 }

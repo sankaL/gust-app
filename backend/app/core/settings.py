@@ -39,7 +39,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MIGRATION_DATABASE_URL"),
     )
     required_alembic_revision: str = Field(
-        default="0021_ios_capture_delivery",
+        default="0022_voice_settings",
         validation_alias=AliasChoices("REQUIRED_ALEMBIC_REVISION"),
     )
     run_startup_checks: bool = Field(
@@ -209,6 +209,12 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CAPTURE_RETENTION_DAYS"),
     )
     elevenlabs_api_key: SecretStr | None = None
+    # Lets clients offer on-device speech recognition. Off by default so the backend can ship
+    # first; turning it off again never uploads recordings already marked for on-device use.
+    local_speech_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("LOCAL_SPEECH_ENABLED"),
+    )
     apns_team_id: str | None = None
     apns_key_id: str | None = None
     apns_private_key: SecretStr | None = None

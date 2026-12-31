@@ -25,7 +25,12 @@ from app.core.input_safety import (
     validate_plain_text,
 )
 from app.db.repositories import SessionContext
-from app.services.capture import CaptureService, ReviewCaptureResult, SubmitCaptureResult
+from app.services.capture import (
+    CaptureService,
+    LocalSpeechEngine,
+    ReviewCaptureResult,
+    SubmitCaptureResult,
+)
 from app.services.staging import StagingService
 
 router = APIRouter()
@@ -42,6 +47,8 @@ class TextCaptureRequest(BaseModel):
     recorded_at: datetime | None = None
     recorded_timezone: str | None = Field(default=None, max_length=80)
     retry_failed: bool = False
+    # Set when an on-device recognizer produced this text from a recording.
+    local_engine: LocalSpeechEngine | None = None
 
     @field_validator("text")
     @classmethod
@@ -94,6 +101,12 @@ class CaptureAlertResponse(BaseModel):
     subtitle: str | None = None
 
 
+class TranscriptionSourceResponse(BaseModel):
+    provider: str
+    model: str | None = None
+    fallback_reason: str | None = None
+
+
 class CaptureReviewResponse(BaseModel):
     capture_id: str
     status: str
@@ -103,6 +116,8 @@ class CaptureReviewResponse(BaseModel):
     extracted_tasks: list[ExtractedTaskResponse] = Field(default_factory=list)
     # Local notification wording for the iPhone app. Null for every other client.
     alert: CaptureAlertResponse | None = None
+    # The speech engine actually used. Null for typed captures.
+    transcription: TranscriptionSourceResponse | None = None
 
 
 class SkippedCaptureItemResponse(BaseModel):
@@ -225,8 +240,12 @@ async def create_text_capture(
             timezone=payload.recorded_timezone,
             retry_failed=payload.retry_failed,
             text=payload.text,
+            local_engine=payload.local_engine,
         )
         return _build_review_response(result)
+    if payload.local_engine is not None:
+        # Without a client ID a retry could stage the same recording twice.
+        raise InvalidCaptureError("On-device recordings need a capture ID.")
     result = await capture_service.create_text_capture(
         user_id=session_context.user.id,
         text=payload.text,
@@ -256,6 +275,11 @@ def _build_review_response(result: ReviewCaptureResult) -> CaptureReviewResponse
         transcript_text=result.transcript_text,
         extracted_tasks=[_build_extracted_task_response(task) for task in result.extracted_tasks],
         alert=CaptureAlertResponse(**asdict(result.alert)) if result.alert else None,
+        transcription=(
+            TranscriptionSourceResponse(**asdict(result.transcription))
+            if result.transcription
+            else None
+        ),
     )
 
 

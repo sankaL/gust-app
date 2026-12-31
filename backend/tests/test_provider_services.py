@@ -9,6 +9,7 @@ import anthropic
 import httpx
 import httpx2
 import pytest
+from pydantic import SecretStr
 
 from app.core.errors import ConfigurationError, InvalidConfigurationError
 from app.core.settings import Settings
@@ -26,6 +27,7 @@ from app.services.extraction import (
 from app.services.extraction_models import ExtractorPayload
 from app.services.reminders import ReminderDeliveryError, ResendReminderService
 from app.services.transcription import (
+    ElevenLabsTranscriptionService,
     OpenRouterTranscriptionService,
     TranscriptionResult,
     TranscriptionServiceError,
@@ -76,6 +78,8 @@ def build_settings() -> Settings:
             "SUPABASE_URL": "http://supabase.test",
             "SUPABASE_ANON_KEY": "test-anon-key",
             "OPENROUTER_API_KEY": "openrouter-key",
+            # Explicit so a developer's own .env cannot change what these tests exercise.
+            "TRANSCRIPTION_MODEL": "elevenlabs/scribe-v2",
             "RESEND_API_KEY": "resend-key",
             "RESEND_FROM_EMAIL": "gust@example.com",
             "RUN_STARTUP_CHECKS": False,
@@ -143,6 +147,80 @@ def test_transcription_uploads_ios_mp4_audio_as_m4a() -> None:
     )
 
     assert b'filename="capture.m4a"' in bodies[0]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content_type", "expected"),
+    [
+        ("capture.webm", "audio/webm", b'filename="capture.webm"'),
+        ("capture.webm", "audio/ogg", b'filename="capture.ogg"'),
+        ("capture.webm", "audio/mp4", b'filename="capture.m4a"'),
+        ("capture", "audio/mpeg", b'filename="capture.mp3"'),
+    ],
+)
+def test_transcription_names_the_upload_after_its_real_container(
+    filename: str, content_type: str, expected: bytes
+) -> None:
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return httpx.Response(200, json={"text": "Call mom"})
+
+    asyncio.run(
+        _transcription_service(handler).transcribe(
+            audio_bytes=b"a", filename=filename, content_type=content_type
+        )
+    )
+
+    assert expected in bodies[0]
+
+
+def test_transcription_reports_openrouter_usage_and_never_sends_keyterms() -> None:
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return httpx.Response(
+            200, json={"text": "Call mom", "usage": {"seconds": 6.4, "cost": 0.000391}}
+        )
+
+    result = asyncio.run(
+        _transcription_service(handler).transcribe(
+            audio_bytes=b"a", filename="a.webm", content_type="audio/webm", keyterms=["Kalo"]
+        )
+    )
+
+    assert b"keyterms" not in bodies[0]
+    assert result.model == "elevenlabs/scribe-v2"
+    assert result.audio_duration_ms == 6400
+    assert result.estimated_cost_usd == 0.000391
+
+
+@pytest.mark.parametrize(
+    ("keyterms", "expected_cost"), [([], 0.02), (["Kalo", "Parley notes"], 0.025)]
+)
+def test_elevenlabs_sends_keyterms_only_when_present_and_estimates_cost(
+    keyterms: list[str], expected_cost: float
+) -> None:
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return httpx.Response(200, json={"text": "Call mom", "audio_duration_secs": 360})
+
+    settings = build_settings()
+    settings.elevenlabs_api_key = SecretStr("el-key")
+    result = asyncio.run(
+        ElevenLabsTranscriptionService(settings, transport=httpx.MockTransport(handler)).transcribe(
+            audio_bytes=b"a", filename="a.webm", content_type="audio/webm", keyterms=keyterms
+        )
+    )
+
+    assert bodies[0].count(b'name="keyterms"') == len(keyterms)
+    assert result.model == "scribe_v3"
+    assert result.audio_duration_ms == 360_000
+    assert result.estimated_cost_usd == pytest.approx(expected_cost)
 
 
 def test_transcription_reuses_the_shared_client() -> None:

@@ -1,7 +1,9 @@
 import { useState } from 'react'
 
 import { Button } from '../../components/Button'
-import { gustNative, nativeLocalPort } from '../../lib/ios'
+import { gustNative, nativeLocalPort, type NativeDraft } from '../../lib/ios'
+import { asSpeechError } from '../../lib/speech/engines'
+import { transcribeNativeDraft } from './captureSpeech'
 import { useNativeRecorder } from './useNativeRecorder'
 
 export function OfflineCapture({ onReconnect }: { onReconnect: () => void }) {
@@ -11,7 +13,19 @@ export function OfflineCapture({ onReconnect }: { onReconnect: () => void }) {
   const [text, setText] = useState('')
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
-  const recorder = useNativeRecorder(() => setNotice('Recording saved on this iPhone.'), unlocked)
+  const [transcript, setTranscript] = useState('')
+  const recorder = useNativeRecorder((draft) => void showSaved(draft), unlocked)
+
+  async function showSaved(draft: NativeDraft) {
+    setNotice('Recording saved on this iPhone.')
+    setTranscript('')
+    setError('')
+    try {
+      setTranscript((await transcribeNativeDraft(draft)).transcript ?? '')
+    } catch (reason) {
+      setError(asSpeechError(reason)?.message ?? 'The recording is saved, but it could not be turned into text yet.')
+    }
+  }
 
   async function unlock() {
     if (unlocking) return
@@ -58,6 +72,7 @@ export function OfflineCapture({ onReconnect }: { onReconnect: () => void }) {
         </label>
         <Button variant="secondary" disabled={savingText || !text.trim()} onClick={() => void saveText()}>{savingText ? 'Saving…' : 'Save text on iPhone'}</Button>
       </> : null}
+      {transcript ? <p className="whitespace-pre-wrap rounded-card bg-surface-container-high px-3 py-2 text-sm">{transcript}</p> : null}
       <p role="status" className="text-sm">{notice} {recorder.drafts.length} saved.</p>
     </>}
     <Button variant="secondary" disabled={recorder.isRecording} onClick={onReconnect}>Try reconnecting</Button>

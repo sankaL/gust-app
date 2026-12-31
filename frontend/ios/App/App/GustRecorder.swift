@@ -9,8 +9,20 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         var state: String
         var captureId: String?
         var text: String?
+        /// Chosen when the recording starts, so a later settings change never redirects saved audio.
+        /// Missing on drafts from older versions, which were always cloud recordings.
+        var engine: GustSpeechEngine?
+        /// Words heard on this iPhone. Frozen once set, so every retry sends the same text.
+        var transcript: String?
+        /// Set before the first request that may reach the server under this draft's ID.
+        var uploadStarted: Bool?
+
+        var speechEngine: GustSpeechEngine { engine ?? .cloud }
+        /// Older versions kept no record of requests, so their voice drafts count as possibly sent.
+        var mayHaveReachedServer: Bool { uploadStarted == true || (engine == nil && text == nil) }
     }
 
+    private nonisolated static let draftLock = NSLock()
     private nonisolated var files: FileManager { FileManager.default }
     nonisolated override init() { super.init() }
     private var engine: AVAudioEngine?
@@ -63,7 +75,8 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         return draft
     }
 
-    func start(owner: UUID, timezone: String, onLimitReached: (@Sendable () -> Void)? = nil) throws -> Draft {
+    func start(owner: UUID, timezone: String, engine speechEngine: GustSpeechEngine = .cloud,
+               onLimitReached: (@Sendable () -> Void)? = nil) throws -> Draft {
         guard active == nil else { throw GustNativeError.recording }
         stopPlayback()
         let session = AVAudioSession.sharedInstance()
@@ -81,7 +94,8 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
         let draft: Draft
         let folder: URL
         do {
-            draft = Draft(id: UUID(), recordedAt: Date(), timezone: timezone, state: "recording")
+            draft = Draft(id: UUID(), recordedAt: Date(), timezone: timezone, state: "recording",
+                          engine: speechEngine)
             folder = try directory(owner, draft.id)
             try files.createDirectory(at: folder, withIntermediateDirectories: true,
                                       attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
@@ -308,6 +322,51 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
+    @discardableResult
+    private nonisolated func update(owner: UUID, id: UUID, _ change: (inout Draft) throws -> Void) throws -> Draft {
+        try Self.draftLock.withLock {
+            var draft = try load(owner: owner, id: id)
+            try change(&draft)
+            try write(draft, at: directory(owner, id))
+            return draft
+        }
+    }
+
+    /// Settles which on-device recognizer reads this recording. A cloud recording may move here only
+    /// while no request for it can have reached the server.
+    nonisolated func useLocal(owner: UUID, id: UUID, engine: GustSpeechEngine) throws -> Draft {
+        try update(owner: owner, id: id) { draft in
+            guard draft.text == nil, engine.isLocal else { throw GustNativeError.invalidRequest }
+            guard draft.transcript == nil else { return }
+            guard !draft.mayHaveReachedServer else { throw GustSpeechError.alreadySent }
+            draft.engine = engine
+        }
+    }
+
+    /// Keeps the first transcript. A draft that changed engine or was removed meanwhile is left alone.
+    nonisolated func saveTranscript(owner: UUID, id: UUID, text: String, engine: GustSpeechEngine) throws -> Draft {
+        try update(owner: owner, id: id) { draft in
+            guard draft.transcript == nil else { return }
+            guard draft.engine == engine, draft.uploadStarted != true else { throw GustSpeechError.alreadySent }
+            draft.transcript = text
+        }
+    }
+
+    /// Only an explicit choice sends a local recording to the cloud, and only before anything was sent.
+    nonisolated func useCloud(owner: UUID, id: UUID) throws -> Draft {
+        try update(owner: owner, id: id) { draft in
+            guard draft.speechEngine.isLocal else { return }
+            guard draft.uploadStarted != true else { throw GustSpeechError.alreadySent }
+            draft.engine = .cloud
+            draft.transcript = nil
+        }
+    }
+
+    /// Records whether the server may already know this draft.
+    nonisolated func markUploadStarted(owner: UUID, id: UUID, _ started: Bool = true) throws {
+        try update(owner: owner, id: id) { $0.uploadStarted = started }
+    }
+
     nonisolated func prepare(owner: UUID, id: UUID) throws -> Draft {
         let folder = try directory(owner, id)
         var draft = try load(owner: owner, id: id)
@@ -413,10 +472,10 @@ final class GustRecorder: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
 
     nonisolated func confirm(owner: UUID, id: UUID, capture: String) throws {
         guard UUID(uuidString: capture) != nil else { throw GustNativeError.invalidRequest }
-        var draft = try load(owner: owner, id: id)
-        draft.state = "review"
-        draft.captureId = capture
-        try write(draft, at: directory(owner, id))
+        try update(owner: owner, id: id) { draft in
+            draft.state = "review"
+            draft.captureId = capture
+        }
         cleanupStaleUploads(owner: owner, id: id)
     }
 

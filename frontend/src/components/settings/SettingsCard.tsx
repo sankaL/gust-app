@@ -12,3 +12,16 @@ export function SettingsCard({ icon: Icon, title, children }: { icon: LucideIcon
     </section>
   )
 }
+
+type SelectOption = { value: string; label: string; disabled?: boolean }
+
+export function SelectRow({ label, value, options, disabled, onChange }: { label: string; value: string; options: SelectOption[]; disabled?: boolean; onChange: (value: string) => void }) {
+  return (
+    <label className="flex min-h-12 items-center justify-between gap-3 rounded-card bg-surface-container-high px-3 text-sm">
+      <span>{label}</span>
+      <select className="min-w-0 max-w-[60%] bg-transparent text-right text-primary" value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
+        {options.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}
+      </select>
+    </label>
+  )
+}

@@ -7,10 +7,8 @@ import {
   approveExtractedTask,
   completeCapture,
   createTextCapture,
-  createVoiceCapture,
   discardAllExtractedTasks,
   discardExtractedTask,
-  uploadNativeCapture,
   reExtractNativeCapture,
   listExtractedTasks,
   listGroups,
@@ -25,6 +23,9 @@ import { TASK_SCREEN_GC_TIME_MS, TASK_SCREEN_STALE_TIME_MS } from '../../lib/tas
 import type { RecordedAudio } from '../../lib/microphone'
 import { buildVoiceCaptureError, captureErrorMessage, resolveCaptureId, uniqueCaptureIds, type CaptureErrorState } from './captureModel'
 import { gustNative, iosBuild, type NativeDraft } from '../../lib/ios'
+import { describeTranscription } from '../../lib/speech/deviceVoice'
+import { OfflineCaptureError, processNativeDraft } from './captureSpeech'
+import { useBrowserVoice, type BrowserVoiceJob } from './useBrowserVoice'
 import { useNativeRecorder } from './useNativeRecorder'
 import { useCaptureRecorder } from './useCaptureRecorder'
 
@@ -32,13 +33,14 @@ function useCaptureState() {
   const [textExpanded, setTextExpanded] = useState(false)
   const [textDraft, setTextDraft] = useState('')
   const [transcript, setTranscript] = useState('')
+  const [source, setSource] = useState<string | null>(null)
   const [reviewCaptureId, setReviewCaptureId] = useState<string | null>(null)
   const [showStaging, setShowStaging] = useState(false)
   const [transcriptionError, setTranscriptionError] = useState<CaptureErrorState | null>(null)
   const [textCaptureError, setTextCaptureError] = useState<string | null>(null)
   const [summary, setSummary] = useState<SubmitCaptureResponse | null>(null)
   const [editTask, setEditTask] = useState<ExtractedTask | null>(null)
-  return { transcript, setTranscript, textExpanded, setTextExpanded, textDraft, setTextDraft, reviewCaptureId, setReviewCaptureId, showStaging, setShowStaging, transcriptionError, setTranscriptionError, textCaptureError, setTextCaptureError, summary, setSummary, editTask, setEditTask }
+  return { transcript, setTranscript, source, setSource, textExpanded, setTextExpanded, textDraft, setTextDraft, reviewCaptureId, setReviewCaptureId, showStaging, setShowStaging, transcriptionError, setTranscriptionError, textCaptureError, setTextCaptureError, summary, setSummary, editTask, setEditTask }
 }
 
 const EMPTY_EXTRACTED_TASKS: ExtractedTask[] = []
@@ -87,26 +89,29 @@ function useCaptureMutations(
     attempted: React.MutableRefObject<Set<string>>
     reviewCaptureId: React.MutableRefObject<string | null>
     showStaging: React.MutableRefObject<boolean>
-  }
+  },
+  browser: ReturnType<typeof useBrowserVoice>,
 ) {
   const queryClient = useQueryClient()
   const reExtractResetRef = useRef<() => void>(() => undefined)
-  const beginReview = ({ capture_id: captureId, extracted_tasks: extractedTasks, transcript_text }: CaptureReviewResponse) => {
+  const beginReview = ({ capture_id: captureId, extracted_tasks: extractedTasks, transcript_text, transcription }: CaptureReviewResponse) => {
     // The capture response already carries the staged tasks; seeding skips a second round trip.
     queryClient.setQueryData(['extracted-tasks', captureId], extractedTasks)
     reExtractResetRef.current()
-    state.setTranscript(transcript_text); state.setSummary(null); state.setTextCaptureError(null); state.setTranscriptionError(null)
+    state.setTranscript(transcript_text); state.setSource(describeTranscription(transcription)); state.setSummary(null); state.setTextCaptureError(null); state.setTranscriptionError(null)
     state.setReviewCaptureId(captureId); state.setShowStaging(true)
     void queryClient.invalidateQueries({ queryKey: ['pending-tasks'] })
   }
+  // Captures work on the device before any request, so being offline must not pause them.
   const text = useMutation({
+    networkMode: iosBuild ? 'always' : 'online',
     mutationFn: async (value: string) => {
       if (iosBuild) {
         if (!session.data?.csrf_token) await waitForLiveBootstrap()
         const draft = await gustNative.saveText({ text: value, timezone: session.data?.timezone ?? undefined })
         refs.activeDraft.current = draft.id
         refs.attempted.current.add(draft.id)
-        return uploadNativeCapture(draft.id)
+        return processNativeDraft(draft, false, queryClient)
       }
       return createTextCapture(value, await ensureCsrfToken(session.data, queryClient))
     },
@@ -119,15 +124,32 @@ function useCaptureMutations(
         })
       }
     },
-    onError: (error) => state.setTextCaptureError(captureErrorMessage(error, 'Text capture could not be prepared.')),
+    onError: (error) => {
+      if (error instanceof OfflineCaptureError) {
+        state.setTextDraft('')
+        state.setTranscriptionError(buildVoiceCaptureError(error))
+        return
+      }
+      state.setTextCaptureError(captureErrorMessage(error, 'Text capture could not be prepared.'))
+    },
   })
   const voice = useMutation({
-    mutationFn: (audio: RecordedAudio) => createVoiceCapture(audio.blob, audio.filename, requireCsrfToken(session.data)),
-    onSuccess: beginReview,
+    networkMode: 'always',
+    mutationFn: (job: BrowserVoiceJob) => browser.process(job),
+    onSuccess: (response) => {
+      beginReview(response)
+      if (response.status !== 'extraction_failed') { browser.lastJob.current = null; return }
+      state.setTranscriptionError({
+        message: 'Processing stopped. Your saved transcript is available to retry.',
+        requestId: null, canRetry: true,
+      })
+    },
     onError: (error) => state.setTranscriptionError(buildVoiceCaptureError(error)),
   })
   const nativeVoice = useMutation({
-    mutationFn: async ({ id, retryFailed }: { id: string; retryFailed?: boolean }) => uploadNativeCapture(id, retryFailed),
+    networkMode: 'always',
+    mutationFn: async ({ id, draft, retryFailed = false }: { id: string; draft?: NativeDraft; retryFailed?: boolean }) =>
+      processNativeDraft(draft ?? await gustNative.useDraft({ id }), retryFailed, queryClient),
     onSuccess: (response) => {
       if (!refs.showStaging.current || refs.reviewCaptureId.current === response.capture_id) beginReview(response)
       else void queryClient.invalidateQueries({ queryKey: ['pending-tasks'] })
@@ -222,16 +244,18 @@ export function useCaptureController({ isActive = true }: { isActive?: boolean }
   const showStagingRef = useRef(state.showStaging)
   reviewCaptureIdRef.current = state.reviewCaptureId
   showStagingRef.current = state.showStaging
+  const browser = useBrowserVoice(queries.session.data)
   const mutations = useCaptureMutations(state, queries.session, {
     activeDraft, attempted, reviewCaptureId: reviewCaptureIdRef, showStaging: showStagingRef,
-  })
-  const retryAudio = useRef<RecordedAudio | null>(null)
+  }, browser)
   const draftBusy = useRef(false)
   const completingCapture = useRef<string | null>(null)
   const onAudio = useCallback((audio: RecordedAudio) => {
     if (!audio.blob.size) return state.setTranscriptionError({ message: 'No audio was captured. Try again or use text capture.', requestId: null, canRetry: false })
-    retryAudio.current = audio; mutations.voice.mutate(audio)
-  }, [mutations.voice, state])
+    const job = browser.finish(audio)
+    attempted.current.add(job.recording.id)
+    mutations.voice.mutate(job)
+  }, [browser, mutations.voice, state])
   const browserRecorder = useCaptureRecorder(onAudio)
   const nativeVoiceRef = useRef(mutations.nativeVoice)
   const textPendingRef = useRef(mutations.text.isPending)
@@ -240,15 +264,15 @@ export function useCaptureController({ isActive = true }: { isActive?: boolean }
   const onNativeSaved = useCallback((draft: NativeDraft) => {
     activeDraft.current = draft.id
     attempted.current.add(draft.id)
-    nativeVoiceRef.current.mutate({ id: draft.id })
+    nativeVoiceRef.current.mutate({ id: draft.id, draft })
   }, [])
   const sessionVerified = queries.session.data?.signed_in === true && (!iosBuild || Boolean(queries.session.data?.csrf_token))
   const native = useNativeRecorder(onNativeSaved, sessionVerified, queries.session.data?.timezone)
   const recorder = iosBuild ? native : browserRecorder
   const refreshDrafts = native.refresh
   useEffect(() => {
-    if (mutations.nativeVoice.isSuccess || mutations.text.isSuccess || mutations.text.isError) void refreshDrafts()
-  }, [mutations.nativeVoice.isSuccess, mutations.text.isSuccess, mutations.text.isError, refreshDrafts])
+    if (mutations.nativeVoice.isSuccess || mutations.nativeVoice.isError || mutations.text.isSuccess || mutations.text.isError) void refreshDrafts()
+  }, [mutations.nativeVoice.isSuccess, mutations.nativeVoice.isError, mutations.text.isSuccess, mutations.text.isError, refreshDrafts])
   useEffect(() => {
     if (!iosBuild) return
     function flush() {
@@ -269,20 +293,48 @@ export function useCaptureController({ isActive = true }: { isActive?: boolean }
       document.removeEventListener('visibilitychange', flush)
     }
   }, [native.drafts, mutations.nativeVoice.isPending, mutations.text.isPending, state.showStaging, onNativeSaved])
-  const processDraft = async (draft: NativeDraft) => {
+  // Transcripts that waited out a lost connection, or an earlier visit, are sent once Gust is reachable.
+  const browserVoiceRef = useRef(mutations.voice)
+  browserVoiceRef.current = mutations.voice
+  const editingDraft = useRef(false)
+  useEffect(() => {
+    if (iosBuild) return
+    function flush() {
+      if (!navigator.onLine || browserVoiceRef.current.isPending || textPendingRef.current ||
+          showStagingRef.current || editingDraft.current || browserRecorder.isRecording) return
+      const next = browser.drafts.find((draft) => !attempted.current.has(draft.id))
+      if (!next || !queries.session.data?.csrf_token) return
+      attempted.current.add(next.id)
+      browserVoiceRef.current.mutate({ draftId: next.id })
+    }
+    function handleOnline() {
+      attempted.current.clear()
+      flush()
+    }
+    flush()
+    window.addEventListener('online', handleOnline)
+    return () => window.removeEventListener('online', handleOnline)
+  }, [browser.drafts, browserRecorder.isRecording, mutations.voice.isPending, mutations.text.isPending, state.showStaging, queries.session.data?.csrf_token])
+  const processDraft = async (draft: Pick<NativeDraft, 'id'>, useCloud = false) => {
     if (draftBusy.current || nativeVoiceRef.current.isPending) return
     draftBusy.current = true
     try {
-      await gustNative.useDraft({ id: draft.id })
+      if (useCloud) await gustNative.switchToCloud({ id: draft.id })
+      const prepared = await gustNative.useDraft({ id: draft.id })
       activeDraft.current = draft.id
       attempted.current.add(draft.id)
       state.setShowStaging(false)
-      nativeVoiceRef.current.mutate({ id: draft.id, retryFailed: true })
+      state.setTranscriptionError(null)
+      nativeVoiceRef.current.mutate({ id: draft.id, draft: prepared, retryFailed: true })
     } catch (error) {
       notifyError(captureErrorMessage(error, 'This saved recording could not be recovered.'))
     } finally {
       draftBusy.current = false
     }
+  }
+  const sendBrowserJob = (job: BrowserVoiceJob) => {
+    state.setTranscriptionError(null); state.setShowStaging(false)
+    mutations.voice.mutate(job)
   }
   const discardDraft = async (id: string) => {
     try {
@@ -298,10 +350,10 @@ export function useCaptureController({ isActive = true }: { isActive?: boolean }
   const review = useCaptureReviewActions({ state, queries, notifyError, notifySuccess })
   const startRecording = async () => {
     state.setTranscriptionError(null); state.setTextCaptureError(null); state.setReviewCaptureId(null); state.setSummary(null)
-    retryAudio.current = null; activeDraft.current = null
+    browser.begin(); activeDraft.current = null
     const started = await recorder.start(); if (!started) state.setTextExpanded(true)
   }
-  const cancelRecording = () => { retryAudio.current = null; activeDraft.current = null; recorder.cancel() }
+  const cancelRecording = () => { browser.lastJob.current = null; activeDraft.current = null; recorder.cancel() }
   const retryVoice = () => {
     if (iosBuild && activeDraft.current) {
       if (mutations.nativeVoice.isPending) return
@@ -309,7 +361,17 @@ export function useCaptureController({ isActive = true }: { isActive?: boolean }
       mutations.nativeVoice.mutate({ id: activeDraft.current, retryFailed: true })
       return
     }
-    if (retryAudio.current) { state.setTranscriptionError(null); mutations.voice.mutate(retryAudio.current) }
+    if (browser.lastJob.current && !mutations.voice.isPending) sendBrowserJob(browser.lastJob.current)
+  }
+  /** The only way a recording made for on-device speech reaches the cloud: its owner asks for it. */
+  const useCloudInstead = () => {
+    if (!window.confirm('Send this recording to Gust for cloud transcription? The audio will leave this device.')) return
+    if (iosBuild) {
+      if (activeDraft.current) void processDraft({ id: activeDraft.current }, true)
+      return
+    }
+    const job = browser.lastJob.current
+    if (job && 'recording' in job && !mutations.voice.isPending) sendBrowserJob({ ...job, useCloud: true })
   }
   const completeReview = async () => {
     const captureId = state.reviewCaptureId
@@ -336,5 +398,5 @@ export function useCaptureController({ isActive = true }: { isActive?: boolean }
       if (completingCapture.current === captureId) completingCapture.current = null
     }
   }
-  return { state, queries, mutations, recorder, native, processDraft, discardDraft, review, retryVoice, canRetry: iosBuild ? activeDraft.current !== null : !!retryAudio.current, startRecording, cancelRecording, completeReview }
+  return { state, queries, mutations, recorder, native, browser, editingDraft, sendBrowserJob, useCloudInstead, processDraft, discardDraft, review, retryVoice, canRetry: iosBuild ? activeDraft.current !== null : browser.lastJob.current !== null, startRecording, cancelRecording, completeReview }
 }

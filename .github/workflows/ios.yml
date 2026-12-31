@@ -1,0 +1,57 @@
+name: iOS
+
+# Compiles the iPhone app with Xcode, unsigned, and checks that it starts in a simulator.
+on:
+  push:
+    paths:
+      - "frontend/**"
+      - ".github/workflows/ios.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: iphoneos
+            destination: generic/platform=iOS
+          - sdk: iphonesimulator
+            destination: generic/platform=iOS Simulator
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run sync:ios
+      - name: Build
+        run: |
+          xcodebuild build \
+            -project ios/App/App.xcodeproj -scheme App -configuration Debug \
+            -sdk ${{ matrix.sdk }} -destination '${{ matrix.destination }}' \
+            -derivedDataPath "$RUNNER_TEMP/build" CODE_SIGNING_ALLOWED=NO
+      - name: Start the app in a simulator
+        if: matrix.sdk == 'iphonesimulator'
+        run: |
+          device=$(xcrun simctl list devices available --json \
+            | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][-1].udid')
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "$RUNNER_TEMP/build/Build/Products/Debug-iphonesimulator/App.app"
+          launched=$(xcrun simctl launch "$device" ca.gustapp.ios)
+          sleep 15
+          # The app runs as a Mac process, so a crash on start shows up as a missing one.
+          kill -0 "${launched##* }"

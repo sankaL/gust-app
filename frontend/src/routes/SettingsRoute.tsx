@@ -103,7 +103,7 @@ export function SettingsRoute() {
           onTime={(date_only_reminder_time) => update({ date_only_reminder_time })}
         />
       ) : null}
-      <AIAndVoiceSettings csrf={csrfToken} />
+      <AIAndVoiceSettings csrf={csrfToken} owner={sessionQuery.data?.user?.id} />
       <AgentAccessSection />
       <p className="flex items-center justify-center gap-2 text-center font-body text-xs text-on-surface-variant">
         <Check className="h-3.5 w-3.5 text-primary" />Changes save automatically.

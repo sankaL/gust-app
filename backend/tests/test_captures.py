@@ -14,12 +14,14 @@ import anyio
 import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
+from pydantic import SecretStr
 from starlette.testclient import TestClient
 
 import app.services.capture as capture_service_module
 from app.core.action_locks import ActionLockBusyError, user_action_lock
 from app.core.dependencies import (
     get_auth_service,
+    get_elevenlabs_service,
     get_extraction_service,
     get_transcription_service,
 )
@@ -66,6 +68,7 @@ class FakeTranscriptionService:
     result: TranscriptionResult | None = None
     error: Exception | None = None
     call_count: int = 0
+    requests: list[dict[str, Any]] = field(default_factory=list)
 
     async def transcribe(
         self,
@@ -73,8 +76,18 @@ class FakeTranscriptionService:
         audio_bytes: bytes,
         filename: str,
         content_type: str,
+        model: str | None = None,
+        keyterms: Any = (),
     ) -> TranscriptionResult:
         self.call_count += 1
+        self.requests.append(
+            {
+                "filename": filename,
+                "content_type": content_type,
+                "model": model,
+                "keyterms": list(keyterms),
+            }
+        )
         assert audio_bytes
         assert filename
         assert content_type
@@ -129,6 +142,53 @@ def _override_transcription_service(app: FastAPI, service: FakeTranscriptionServ
     app.dependency_overrides[get_transcription_service] = lambda: service
 
 
+def _use_both_cloud_providers(
+    app: FastAPI,
+    *,
+    elevenlabs: FakeTranscriptionService,
+    openrouter: FakeTranscriptionService,
+) -> None:
+    settings = app.state.settings
+    settings.elevenlabs_api_key = SecretStr("el-test-key")
+    settings.openrouter_api_key = "or-test-key"
+    app.dependency_overrides[get_elevenlabs_service] = lambda: elevenlabs
+    _override_transcription_service(app, openrouter)
+
+
+def _transcribed(provider: str, model: str) -> FakeTranscriptionService:
+    return FakeTranscriptionService(
+        result=TranscriptionResult(
+            transcript_text="Review the Kalo release",
+            provider=provider,
+            latency_ms=12,
+            model=model,
+            audio_duration_ms=2500,
+            estimated_cost_usd=0.0002,
+        )
+    )
+
+
+def _voice_request(client: TestClient, headers: dict[str, str], *, ios: bool, **ios_fields: str):
+    if not ios:
+        return client.post(
+            "/captures/voice",
+            files={"audio": ("capture.webm", b"voice-bytes", "audio/webm;codecs=opus")},
+            headers=headers,
+        )
+    fields = {
+        "client_capture_id": str(uuid.uuid4()),
+        "recorded_at": datetime.now(UTC).isoformat(),
+        "recorded_timezone": "America/Toronto",
+        **ios_fields,
+    }
+    return client.post(
+        "/captures/voice",
+        data=fields,
+        files={"audio": ("capture.m4a", b"voice-bytes", "audio/mp4")},
+        headers=headers,
+    )
+
+
 def _override_extraction_service(app: FastAPI, service: FakeExtractionService) -> None:
     app.dependency_overrides[get_extraction_service] = lambda: service
 
@@ -140,7 +200,9 @@ def test_provider_dependencies_use_the_shared_lifespan_clients() -> None:
 
     transcription = get_transcription_service(request, settings)
     extraction = get_extraction_service(request, settings)
+    elevenlabs = get_elevenlabs_service(request, settings)
 
+    assert elevenlabs._client is shared.transcription
     assert isinstance(transcription, OpenRouterTranscriptionService)
     assert transcription.settings is settings
     assert transcription._client is shared.transcription
@@ -1882,3 +1944,180 @@ def test_ios_capture_replays_one_review_after_response_loss(
     assert client.post(approve, headers=headers).status_code == 409
     with connection_scope(app.state.settings.database_url) as connection:
         assert connection.scalar(sa.select(sa.func.count()).select_from(tasks)) == 1
+
+
+@pytest.mark.parametrize("ios", [False, True])
+def test_every_client_uses_direct_scribe_v3_by_default(
+    app: FastAPI, client: TestClient, ios: bool
+) -> None:
+    headers = _authenticated_headers(app, client)
+    direct, openrouter = _transcribed("elevenlabs", "scribe_v3"), FakeTranscriptionService()
+    _use_both_cloud_providers(app, elevenlabs=direct, openrouter=openrouter)
+    _seed_group(client, user_id="11111111-1111-1111-1111-111111111111", name="Kalo")
+
+    response = _voice_request(client, headers, ios=ios)
+
+    assert response.status_code == 201, response.json()
+    assert (direct.call_count, openrouter.call_count) == (1, 0)
+    # The browser's real container reaches the provider; it is never relabelled as m4a.
+    assert direct.requests[0]["content_type"] == ("audio/mp4" if ios else "audio/webm")
+    assert direct.requests[0]["filename"] == ("capture.m4a" if ios else "capture.webm")
+    assert direct.requests[0]["keyterms"] == ["Kalo"]
+    assert response.json()["transcription"] == {
+        "provider": "elevenlabs",
+        "model": "scribe_v3",
+        "fallback_reason": None,
+    }
+    with connection_scope(app.state.settings.database_url) as connection:
+        row = connection.execute(sa.select(captures)).one()
+    assert (row.transcription_request_count, row.audio_duration_ms) == (1, 2500)
+    assert row.transcription_cost_usd == pytest.approx(0.0002)
+
+
+@pytest.mark.parametrize("ios", [False, True])
+def test_saved_openrouter_choice_is_honored_without_hints(
+    app: FastAPI, client: TestClient, ios: bool
+) -> None:
+    headers = _authenticated_headers(app, client)
+    direct = FakeTranscriptionService()
+    openrouter = _transcribed("openrouter", "elevenlabs/scribe-v2")
+    _use_both_cloud_providers(app, elevenlabs=direct, openrouter=openrouter)
+    selection = client.get("/settings/ai").json()
+    selection.pop("options")
+    saved = client.put(
+        "/settings/ai", json={**selection, "dictation": "openrouter_scribe"}, headers=headers
+    )
+    assert saved.status_code == 200
+
+    response = _voice_request(client, headers, ios=ios)
+
+    assert response.status_code == 201, response.json()
+    assert (direct.call_count, openrouter.call_count) == (0, 1)
+    assert openrouter.requests[0]["model"] == "elevenlabs/scribe-v2"
+    assert openrouter.requests[0]["keyterms"] == []
+
+
+@pytest.mark.parametrize("ios", [False, True])
+def test_confirmed_quota_error_falls_back_exactly_once(
+    app: FastAPI, client: TestClient, ios: bool
+) -> None:
+    headers = _authenticated_headers(app, client)
+    direct = FakeTranscriptionService(
+        error=TranscriptionServiceError("quota", failure_reason="quota_exceeded")
+    )
+    openrouter = _transcribed("openrouter", "elevenlabs/scribe-v2")
+    _use_both_cloud_providers(app, elevenlabs=direct, openrouter=openrouter)
+
+    response = _voice_request(client, headers, ios=ios)
+
+    assert response.status_code == 201, response.json()
+    assert (direct.call_count, openrouter.call_count) == (1, 1)
+    assert response.json()["transcription"] == {
+        "provider": "openrouter",
+        "model": "elevenlabs/scribe-v2",
+        "fallback_reason": "quota_exceeded",
+    }
+    with connection_scope(app.state.settings.database_url) as connection:
+        assert connection.scalar(sa.select(captures.c.transcription_request_count)) == 2
+
+
+@pytest.mark.parametrize("ios", [False, True])
+def test_quota_fallback_can_be_turned_off(app: FastAPI, client: TestClient, ios: bool) -> None:
+    headers = _authenticated_headers(app, client)
+    direct = FakeTranscriptionService(
+        error=TranscriptionServiceError("quota", failure_reason="quota_exceeded")
+    )
+    openrouter = FakeTranscriptionService()
+    _use_both_cloud_providers(app, elevenlabs=direct, openrouter=openrouter)
+    assert client.put("/settings/voice", json={"cloud_fallback": False}, headers=headers).is_success
+
+    response = _voice_request(client, headers, ios=ios)
+
+    assert response.json()["error"]["code"] == "ai_service_quota_exceeded"
+    assert openrouter.call_count == 0
+
+
+@pytest.mark.parametrize("ios", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [
+        InvalidConfigurationError("rejected key"),
+        TranscriptionServiceError("silence", failure_reason="no_speech"),
+        TranscriptionServiceError("slow", failure_reason="timeout"),
+        TranscriptionServiceError("busy", failure_reason="provider_unavailable"),
+        TranscriptionServiceError("odd", failure_reason="provider_invalid_response"),
+    ],
+)
+def test_other_failures_never_reach_a_second_paid_provider(
+    app: FastAPI, client: TestClient, ios: bool, error: Exception
+) -> None:
+    headers = _authenticated_headers(app, client)
+    direct, openrouter = FakeTranscriptionService(error=error), FakeTranscriptionService()
+    _use_both_cloud_providers(app, elevenlabs=direct, openrouter=openrouter)
+
+    response = _voice_request(client, headers, ios=ios)
+
+    assert response.status_code >= 400
+    assert (direct.call_count, openrouter.call_count) == (1, 0)
+
+
+def test_on_device_text_keeps_voice_origin_and_the_recorded_day(
+    app: FastAPI, client: TestClient
+) -> None:
+    headers = _authenticated_headers(app, client)
+    cloud = FakeTranscriptionService()
+    _use_both_cloud_providers(app, elevenlabs=cloud, openrouter=cloud)
+    extraction = FakeExtractionService(
+        responses=[
+            {
+                "tasks": [
+                    {"title": "Review it", "group_name": "Inbox", "top_confidence": 0.94},
+                ]
+            }
+        ]
+    )
+    _override_extraction_service(app, extraction)
+    # Said just before midnight in Toronto, submitted after the day changed.
+    toronto = ZoneInfo("America/Toronto")
+    recorded = (datetime.now(toronto) - timedelta(days=1)).replace(hour=23, minute=59)
+    payload = {
+        "text": "Remind me tomorrow at nine to review the Kalo release",
+        "client_capture_id": str(uuid.uuid4()),
+        "recorded_at": recorded.isoformat(),
+        "recorded_timezone": "America/Toronto",
+        "local_engine": "tinyasr",
+    }
+
+    first = client.post("/captures/text", json=payload, headers=headers)
+    replay = client.post("/captures/text", json=payload, headers=headers)
+    changed = client.post(
+        "/captures/text", json={**payload, "text": "Different words"}, headers=headers
+    )
+
+    assert first.status_code == 201, first.json()
+    assert replay.json() == first.json()
+    assert changed.status_code == 409
+    assert cloud.call_count == 0
+    assert extraction.call_count == 1
+    assert extraction.requests[0].current_local_date == recorded.date()
+    assert first.json()["transcription"]["provider"] == "tinyasr"
+    with connection_scope(app.state.settings.database_url) as connection:
+        row = connection.execute(sa.select(captures)).one()
+    assert (row.input_type, row.transcription_provider) == ("voice", "tinyasr")
+    # On-device work is not billed speech.
+    assert row.transcription_request_count is None
+    assert row.transcription_cost_usd is None
+
+
+def test_on_device_text_requires_a_capture_id_and_csrf(app: FastAPI, client: TestClient) -> None:
+    headers = _authenticated_headers(app, client)
+    payload = {"text": "Buy milk", "local_engine": "tinyasr"}
+
+    assert client.post("/captures/text", json=payload, headers=headers).status_code == 422
+    assert client.post("/captures/text", json=payload).status_code == 403
+    unknown = client.post(
+        "/captures/text", json={**payload, "local_engine": "whisper"}, headers=headers
+    )
+    assert unknown.status_code == 422
+    with connection_scope(app.state.settings.database_url) as connection:
+        assert connection.scalar(sa.select(sa.func.count()).select_from(captures)) == 0

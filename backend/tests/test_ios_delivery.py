@@ -422,14 +422,10 @@ def test_run_reminders_scheduled_failure_helper():
 
 
 @pytest.mark.asyncio
-async def test_elevenlabs_uses_scribe_v3_and_falls_back_to_openrouter_on_quota(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from app.services.capture import CaptureService
-    from app.services.model_preferences import ModelSelection, parse_stored_selection
+async def test_elevenlabs_uses_scribe_v3_and_classifies_credit_errors_as_quota():
+    from app.services.model_preferences import parse_stored_selection
     from app.services.transcription import (
         ElevenLabsTranscriptionService,
-        TranscriptionResult,
         TranscriptionServiceError,
     )
 
@@ -462,39 +458,6 @@ async def test_elevenlabs_uses_scribe_v3_and_falls_back_to_openrouter_on_quota(
     )
     assert res.transcript_text == "Buy coffee"
     assert b'name="model_id"' in seen_bodies[0] and b"scribe_v3" in seen_bodies[0]
-
-    # When direct ElevenLabs hits quota_exceeded, iOS dictation falls back to OpenRouter Scribe v2.
-    async def quota_fail(self, **kwargs):
-        raise TranscriptionServiceError("quota", failure_reason="quota_exceeded")
-
-    monkeypatch.setattr(ElevenLabsTranscriptionService, "transcribe", quota_fail)
-
-    class _FallbackOpenRouter:
-        called = False
-
-        async def transcribe(self, **kwargs):
-            self.called = True
-            return TranscriptionResult(
-                transcript_text="Fallback transcript", provider="openrouter", latency_ms=12
-            )
-
-    fallback = _FallbackOpenRouter()
-    service = CaptureService(
-        settings=settings,
-        transcription_service=fallback,
-        extraction_service=SimpleNamespace(),
-        staging_service=SimpleNamespace(),
-    )
-    result = await service._transcribe_ios_audio(
-        capture_id="cap-1",
-        user_id="user-1",
-        selection=ModelSelection(dictation="elevenlabs"),
-        available_dictation=["elevenlabs", "openrouter_scribe"],
-        audio=b"audio",
-    )
-    assert fallback.called is True
-    assert result.transcript_text == "Fallback transcript"
-    assert result.provider == "openrouter"
 
     # Clamps unavailable stored dictation back to openrouter_scribe when ELEVENLABS_API_KEY is unset
     settings.elevenlabs_api_key = None

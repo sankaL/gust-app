@@ -525,7 +525,7 @@ Schema changes:
 
 New environment variables (all fail closed when unset):
 
-- `ELEVENLABS_API_KEY` (optional; enables direct ElevenLabs Scribe v2 dictation choice in Settings → AI & Voice)
+- `ELEVENLABS_API_KEY` (optional; enables the direct ElevenLabs Scribe v3 dictation choice in Settings → AI & Voice)
 - `ENABLE_MUSE_EXTRACTION` (default `false`; gates Muse Ember 1.1 extraction option)
 - `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_PRIVATE_KEY`, `APNS_TOKEN_ENCRYPTION_KEY`, `APNS_TOPIC` (default `ca.gustapp.ios`; required on `backend` and `task-reminder-cron` before connecting an iPhone for Apple push alerts)
 - `COMBINED_WORKER_ENABLED` (default `false`; keep `false` until the signed iPhone build is verified, then set `true` on `backend` and `task-reminder-cron` atomically while pausing `digest-daily-cron` and `digest-weekly-cron` so `POST /internal/reminders/run` returns `410` and the single 5-minute worker owns APNs, email digests, and retention)
@@ -541,6 +541,35 @@ Rollout and verification order:
 Rollback:
 
 - While `COMBINED_WORKER_ENABLED=false`, old cron services and Pushover remain unaffected. To roll back after cutover, pause `task-reminder-cron`, set `COMBINED_WORKER_ENABLED=false`, reconcile `digest_dispatches` and pending `reminders`, and re-enable the legacy cron services before dropping any APNs credentials.
+
+## Voice Settings and Transcription Usage (`0022_voice_settings`)
+
+Revision `0022_voice_settings` (revising `0021_ios_capture_delivery`) is additive. Every new column is nullable with no default, so there is no table rewrite and no backfill, and the previous backend ignores them.
+
+Schema changes:
+
+- `ai_preferences`: adds `voice_settings` (existing forced RLS policy applies unchanged)
+- `captures`: adds `transcription_model`, `transcription_fallback_reason`, `transcription_request_count`, `transcription_cost_usd`, and `audio_duration_ms`
+
+New environment variable:
+
+- `LOCAL_SPEECH_ENABLED` (default `false`; shows the on-device speech choices)
+
+Rollout order:
+
+1. Take a fresh Supabase backup.
+2. Deploy `backend` and `task-reminder-cron` with `LOCAL_SPEECH_ENABLED` unset. The backend runs `alembic upgrade head`.
+3. Set `REQUIRED_ALEMBIC_REVISION=0022_voice_settings` wherever Railway pins it.
+4. Run `python scripts/prod/check-postgres-rls.py --database-url "$DATABASE_URL"`.
+5. Record one capture with the current iPhone app. The row should show `transcription_provider = 'elevenlabs'`, `transcription_model = 'scribe_v3'`, `transcription_request_count = 1`, and a duration. Personalized vocabulary is on by default, so group names go to ElevenLabs from this deploy onward. The owner can switch it off once the new app is installed.
+6. Ship the new iPhone build, check cloud capture and the lock-screen upload, then set `LOCAL_SPEECH_ENABLED=true` on `backend` and test each engine in airplane mode.
+
+Rollback:
+
+- Set `LOCAL_SPEECH_ENABLED=false` first. Local drafts stay on the device and can still be sent as text by the installed app. No setting here uploads their audio.
+- Keep the `0022` backend running while any new iPhone build has unsent local drafts. An older backend ignores `local_engine`, so it accepts the text but records it as a typed capture.
+- To roll back backend code, deploy a revert that **keeps** `backend/alembic/versions/0022_voice_settings.py` and `REQUIRED_ALEMBIC_REVISION=0022_voice_settings`. Do not redeploy the previous image as it is: its pre-deploy `alembic upgrade head` cannot find revision `0022` and stops the deploy. The current deployment keeps serving if that happens.
+- Do not run the downgrade. It keeps the added columns on purpose, so running the upgrade again afterwards would fail on columns that already exist.
 
 ## Pushover Credential Key Rotation
 

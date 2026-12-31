@@ -17,7 +17,7 @@ Gust is a mobile-first web application with:
 - Supabase-hosted Postgres and Supabase Auth (email + password)
 - server-side integrations for transcription, extraction, and digest email delivery
 
-The frontend talks only to the backend API. It does not call the database, transcription provider, extraction provider, or email provider directly.
+The frontend talks only to the backend API. It does not call the database, transcription provider, extraction provider, or email provider directly. The one exception is the public TinyASR model download, which is requested by the user, carries no cookies or account data, and is checked against a pinned hash.
 
 ## Stack Decisions
 
@@ -33,7 +33,7 @@ The frontend talks only to the backend API. It does not call the database, trans
 | Migrations | Alembic | Standard schema migration workflow |
 | Auth provider | Supabase Auth with email + password (admin-created accounts) | Managed identity for a single-user-per-account app |
 | Database | Supabase Postgres | Managed Postgres with backups and hosted auth adjacency |
-| Transcription | Direct ElevenLabs Scribe v3 (`scribe_v3`, default when `ELEVENLABS_API_KEY` is set) with automatic quota fallback to ElevenLabs Scribe v2 via OpenRouter (`elevenlabs/scribe-v2`) | Uses monthly direct ElevenLabs credits first, then falls back cleanly to OpenRouter |
+| Transcription | Direct ElevenLabs Scribe v3 (`scribe_v3`, default when `ELEVENLABS_API_KEY` is set) with one optional quota fallback to ElevenLabs Scribe v2 via OpenRouter (`elevenlabs/scribe-v2`); optional on-device Apple Speech (iOS 26+) or TinyASR | Uses monthly direct ElevenLabs credits first, then falls back cleanly to OpenRouter |
 | Extraction | Claude Haiku 5.5 via OpenRouter's Anthropic-compatible API (official `anthropic` SDK), JSON-schema structured outputs | One OpenRouter key for all AI calls; thinking off, schema-constrained output |
 | Email | Resend | Simple transactional email API with idempotency support |
 | Hosting | Cloudflare Pages (frontend) + Railway (API and scheduled jobs) | Free static edge hosting for the SPA; sleeping API and cron containers on Railway |
@@ -282,7 +282,8 @@ Keep backend code separated by responsibility:
 
 - auth/session handling
 - capture orchestration
-- transcription client (OpenRouter Voxtral + direct ElevenLabs Scribe v2)
+- transcription clients (direct ElevenLabs Scribe v3 + OpenRouter Scribe v2) behind one routing policy (`cloud_transcription.py`)
+- voice settings and recognition hints (`voice_settings.py`)
 - extraction & categorization clients (OpenRouter Claude Haiku, gated Muse Ember 1.1, TypeSafe Jev 1.14 Decisions API)
 - model preferences (`ai_preferences`)
 - task write logic
@@ -345,7 +346,7 @@ Reason:
 
 ### Transcription
 
-Use direct ElevenLabs (`POST https://api.elevenlabs.io/v1/speech-to-text`, `model_id="scribe_v3"`) as the default iOS dictation provider when `ELEVENLABS_API_KEY` is configured, with automatic fallback on credit exhaustion (`quota_exceeded`) to OpenRouter's speech-to-text endpoint (`POST https://openrouter.ai/api/v1/audio/transcriptions`) using ElevenLabs Scribe v2 (`elevenlabs/scribe-v2`, `TRANSCRIPTION_MODEL`). Users can also choose OpenRouter Scribe v2 directly in Settings → AI & Voice.
+Use direct ElevenLabs (`POST https://api.elevenlabs.io/v1/speech-to-text`, `model_id="scribe_v3"`) as the default dictation provider for iPhone and browser captures when `ELEVENLABS_API_KEY` is configured, with one fallback on credit exhaustion (`quota_exceeded`), when enabled in Settings, to OpenRouter's speech-to-text endpoint (`POST https://openrouter.ai/api/v1/audio/transcriptions`) using ElevenLabs Scribe v2 (`elevenlabs/scribe-v2`, `TRANSCRIPTION_MODEL`). Users can also choose OpenRouter Scribe v2 directly in Settings → AI & Voice.
 
 Local development and production both use the real provider. Dev mode changes
 authentication and local infrastructure behavior, but it does not mock transcription;
@@ -355,12 +356,32 @@ Operational contract:
 
 - backend sends the recording as one multipart request (`model`, `file`) and receives `{text, usage}` in the response; there is no upload, job, or polling step
 - OpenRouter infers the format from the file extension, so iOS `audio/mp4` recordings are uploaded as `.m4a` (same container); Chrome sends `.webm`
+- the file extension always follows the real container (`.webm`, `.ogg`, `.m4a`, …); WebM is never relabelled as M4A
+- `cloud_transcription.transcribe_in_cloud` is the only place that picks a provider; an authentication error, silence, timeout, or any other failure is never retried with the other paid provider
+- recognition hints go to ElevenLabs as `keyterms` (at most 50, each at most 50 characters and 5 words) and are left out when empty or when OpenRouter is used
+- each capture stores the provider, model, fallback reason, audio duration, request count, and estimated cost, and a `transcription_usage` log event carries the same numbers without any text; ElevenLabs' monthly allowance is shared with other uses and cannot be read from these numbers
 - the request is bounded by `TRANSCRIPTION_TIMEOUT_SECONDS` (default 20)
 - one process-wide `httpx.AsyncClient` is opened in the app lifespan and reused, so captures skip a fresh TLS handshake; it is closed on shutdown
 - audio is sent inline, not by URL or stored file, so there is nothing to delete afterwards
 - raw audio is discarded after processing
 - transcription latency and failures are logged without logging the transcript body or provider error text
 - measured 2026-10-26 on a 4-second synthetic m4a clip: 440-480 ms end to end (AssemblyAI baseline 3.4 s)
+
+### On-device Speech
+
+`LOCAL_SPEECH_ENABLED` (default `false`) decides whether clients offer on-device speech. Turning it off hides the controls for devices that never used them. A device that already chose on-device speech keeps its choice, so its recordings are never redirected to the cloud.
+
+| Engine | Where | Files |
+|---|---|---|
+| Apple Speech | iOS 26 or later: `SpeechTranscriber`, then `DictationTranscriber` | Managed by iOS, requested through `AssetInventory` |
+| TinyASR | iOS 16 or later through `TinyASR.xcframework`; browsers with WebAssembly SIMD, through a worker | One English pack (33 MB model plus 2 MB voice-activity model, compressed) |
+
+- **iPhone:** `GustSpeech.swift` holds both engines, the pack download, and the per-account choice. `GustRecorder` stamps the engine on the draft when recording starts and freezes the first transcript. `GustPlugin.upload` refuses a local draft without a transcript, and otherwise sends `POST /captures/text` with `local_engine`, the original `client_capture_id`, `recorded_at`, and `recorded_timezone`. A draft is marked before its first request leaves, and from then on it cannot change engine or text.
+- **Browser:** `frontend/src/lib/speech/` holds the WASM engine, worker, and pack store. Audio is decoded by the browser, recognized in the worker, and never sent. Transcripts wait in owner-scoped `localStorage`; engine names are the only other value stored there. No service worker is involved.
+- **Pack safety:** both clients download from the same pinned Hugging Face revision, check the SHA-256 and unpacked size before activating anything, and check again before use. A damaged or evicted pack reports "download again" and never falls through to the cloud.
+- **Pins:** TinyASR commit `388ffb2eb7d3ba39d9c6b39272f2d6a47b1dc454` and model revision `0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`. Rebuild the native library with `scripts/ios/build-tinyasr.sh`. The pins in `GustSpeech.swift` and `pack.ts` must change together.
+- **iPhone bundle:** the `ios` Vite mode leaves out the browser recognizer and its download hosts.
+- Licenses for TinyASR (Apache-2.0), Silero VAD (MIT), and the YODAS v3 training data (CC BY 3.0) are shown in Settings.
 
 ### AI Provider Account Failures
 

@@ -46,7 +46,10 @@ from app.services.reminders import (
 )
 from app.services.staging import StagingService
 from app.services.task_service import TaskService
-from app.services.transcription import OpenRouterTranscriptionService
+from app.services.transcription import (
+    ElevenLabsTranscriptionService,
+    OpenRouterTranscriptionService,
+)
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
@@ -69,6 +72,17 @@ def get_transcription_service(
     )
 
 
+def get_elevenlabs_service(
+    request: Request,
+    settings: SettingsDep,
+) -> ElevenLabsTranscriptionService:
+    clients = getattr(request.app.state, "ai_clients", None)
+    return ElevenLabsTranscriptionService(
+        settings,
+        client=clients.transcription if clients is not None else None,
+    )
+
+
 def get_extraction_service(request: Request, settings: SettingsDep) -> ClaudeExtractionService:
     clients = getattr(request.app.state, "ai_clients", None)
     return ClaudeExtractionService(
@@ -83,6 +97,10 @@ def get_capture_service(
         OpenRouterTranscriptionService,
         Depends(get_transcription_service),
     ],
+    elevenlabs_service: Annotated[
+        ElevenLabsTranscriptionService,
+        Depends(get_elevenlabs_service),
+    ],
     extraction_service: Annotated[
         ClaudeExtractionService,
         Depends(get_extraction_service),
@@ -95,6 +113,7 @@ def get_capture_service(
     return CaptureService(
         settings=settings,
         transcription_service=transcription_service,
+        elevenlabs_service=elevenlabs_service,
         extraction_service=extraction_service,
         staging_service=staging_service,
     )

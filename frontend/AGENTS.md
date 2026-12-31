@@ -18,7 +18,7 @@ Keep this file focused on **durable frontend engineering rules** for Gust. Do no
 ## Architecture & State
 - Follow the committed stack: React + TypeScript + Vite, React Router, TanStack Query, Tailwind CSS + CSS variables, and `vite-plugin-pwa`.
 - Use URL state for navigation/filter state, local component state for transient interaction state, and TanStack Query for server-backed data.
-- The frontend talks only to the backend API. Do not call the database, auth provider internals, transcription provider, extraction provider, or email provider directly from the client.
+- The frontend talks only to the backend API, apart from the user-requested, hash-pinned TinyASR model download. Do not call the database, auth provider internals, transcription provider, extraction provider, or email provider directly from the client.
 - Local testing should honor the repo's dev-mode environment flag and run against the Makefile-managed Docker stack rather than hosted production services.
 
 ## Auth & Network Rules

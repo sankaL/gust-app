@@ -49,11 +49,15 @@ describe('audio recorder lifecycle', () => {
     expect(onComplete).not.toHaveBeenCalled()
   })
 
-  it('stops the stream and returns the captured audio on normal completion', () => {
+  it.each([
+    ['audio/webm;codecs=opus', 'capture.webm'],
+    ['audio/ogg; codecs=opus', 'capture.ogg'],
+    ['audio/mp4', 'capture.mp4'],
+  ])('stops the stream and names a finished %s recording %s', (mimeType, filename) => {
     const { stream, stop } = streamWithStop()
     const onComplete = vi.fn()
     class RecorderMock {
-      mimeType = 'audio/webm'
+      mimeType = mimeType
       ondataavailable: ((event: { data: Blob }) => void) | null = null
       onstop: (() => void) | null = null
       onerror: ((event: { error: Error }) => void) | null = null
@@ -67,6 +71,6 @@ describe('audio recorder lifecycle', () => {
     expect(stop).toHaveBeenCalledOnce()
     const audio = onComplete.mock.calls[0]?.[0] as RecordedAudio
     expect(audio.blob).toBeInstanceOf(Blob)
-    expect(audio.filename).toBe('capture.webm')
+    expect(audio.filename).toBe(filename)
   })
 })

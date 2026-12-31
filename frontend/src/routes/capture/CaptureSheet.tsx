@@ -8,6 +8,7 @@ import { useNotifications } from '../../components/Notifications'
 import { BottomSheet, SheetHeader } from '../../components/ui/BottomSheet'
 import { EmptyState, InlineNotice, SegmentedControl } from '../../components/ui/controls'
 import type { ExtractedTask } from '../../lib/api'
+import type { WebVoiceDraft } from '../../lib/speech/webDrafts'
 import type { CaptureLaunchMode } from '../../hooks/useShellSheets'
 import type { CaptureErrorState } from './captureModel'
 import type { useCaptureController } from './useCaptureController'
@@ -70,25 +71,77 @@ function useRotatingMessage(active: boolean) {
   return { index, message: PROCESSING_MESSAGES[index] }
 }
 
-function CaptureErrors({ permissionError, transcriptionError, canRetry, onRetry, onDismiss }: { permissionError: string | null; transcriptionError: CaptureErrorState | null; canRetry: boolean; onRetry: () => void; onDismiss: () => void }) {
+type TranscriptionNoticeProps = { error: CaptureErrorState; canRetry: boolean; onRetry: () => void; onUseCloud: () => void; onDismiss: () => void }
+
+function TranscriptionNotice({ error, canRetry, onRetry, onUseCloud, onDismiss }: TranscriptionNoticeProps) {
+  // A capture waiting for a connection is safe, so it reads as status rather than an error.
+  const waiting = error.waiting ?? false
+  return (
+    <InlineNotice
+      tone={waiting ? 'neutral' : 'error'}
+      role={waiting ? 'status' : 'alert'}
+      action={<>
+        {error.canRetry && canRetry ? <Button variant="primary" size="sm" onClick={onRetry}>{waiting ? 'Send now' : 'Retry Same Recording'}</Button> : null}
+        {error.offerCloud && canRetry ? <Button variant="secondary" size="sm" onClick={onUseCloud}>Use cloud instead</Button> : null}
+        <Button variant="ghost" size="sm" onClick={onDismiss}>Dismiss</Button>
+      </>}
+    >
+      <p>{error.message}</p>
+      {error.requestId ? <p className="mt-1 text-xs opacity-75">Support ID: {error.requestId}</p> : null}
+    </InlineNotice>
+  )
+}
+
+function CaptureErrors({ permissionError, controller }: { permissionError: string | null; controller: CaptureController }) {
+  const { transcriptionError, setTranscriptionError } = controller.state
   if (!permissionError && !transcriptionError) return null
   return (
     <div className="animate-rise-in space-y-2">
       {permissionError ? <InlineNotice tone="warning" role="alert" action={iosBuild && permissionError.includes("microphone access") ? <Button variant="secondary" onClick={() => void gustNative.openSettings().catch(() => undefined)}>Open Settings</Button> : undefined}>{permissionError}</InlineNotice> : null}
       {transcriptionError ? (
-        <InlineNotice
-          tone="error"
-          role="alert"
-          action={<>
-            {transcriptionError.canRetry && canRetry ? <Button variant="primary" size="sm" onClick={onRetry}>Retry Same Recording</Button> : null}
-            <Button variant="ghost" size="sm" onClick={onDismiss}>Dismiss</Button>
-          </>}
-        >
-          <p>{transcriptionError.message}</p>
-          {transcriptionError.requestId ? <p className="mt-1 text-xs opacity-75">Support ID: {transcriptionError.requestId}</p> : null}
-        </InlineNotice>
+        <TranscriptionNotice error={transcriptionError} canRetry={controller.canRetry} onRetry={controller.retryVoice}
+          onUseCloud={controller.useCloudInstead} onDismiss={() => setTranscriptionError(null)} />
       ) : null}
     </div>
+  )
+}
+
+function WaitingTranscript({ draft, controller }: { draft: WebVoiceDraft; controller: CaptureController }) {
+  const { browser, editingDraft, mutations } = controller
+  const recorded = new Date(draft.recordedAt).toLocaleString()
+  return (
+    <li className="space-y-2 border-t border-outline/30 pt-3">
+      <p className="text-sm">{recorded} · {draft.submitted ? 'Sent, waiting for a reply' : 'Saved on this device'}</p>
+      {draft.submitted ? <p className="whitespace-pre-wrap text-sm text-on-surface-variant">{draft.text}</p> : (
+        <textarea
+          aria-label={`Transcript from ${recorded}`}
+          className="w-full rounded-card bg-surface px-3 py-2 text-sm leading-6"
+          value={draft.text} maxLength={20_000} rows={3}
+          onFocus={() => { editingDraft.current = true }}
+          onBlur={() => { editingDraft.current = false }}
+          onChange={(event) => browser.edit(draft, event.target.value)}
+        />
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button variant="secondary" size="sm" disabled={mutations.voice.isPending || !draft.text.trim()} onClick={() => controller.sendBrowserJob({ draftId: draft.id })}>{draft.submitted ? 'Retry' : 'Send'}</Button>
+        <Button variant="ghost" size="sm" onClick={() => { if (window.confirm('Discard this transcript?')) browser.discard(draft.id) }}>Discard</Button>
+      </div>
+    </li>
+  )
+}
+
+function WaitingTranscripts({ controller }: { controller: CaptureController }) {
+  const { drafts } = controller.browser
+  // Unmounting while typing never fires a blur, so the pause on automatic sending is lifted here.
+  const { editingDraft } = controller
+  useEffect(() => () => { editingDraft.current = false }, [editingDraft])
+  return (
+    <details open className="rounded-card bg-surface-container-high px-4 py-3 text-left">
+      <summary className="min-h-8 cursor-pointer font-semibold">Waiting to send ({drafts.length})</summary>
+      <ul className="space-y-3">
+        {drafts.map((draft) => <WaitingTranscript key={draft.id} draft={draft} controller={controller} />)}
+      </ul>
+    </details>
   )
 }
 
@@ -109,13 +162,7 @@ function ComposeView({ controller }: { controller: CaptureController }) {
         options={[{ value: 'speak', label: 'Speak', icon: Mic }, { value: 'type', label: 'Type', icon: Keyboard }]}
         className="w-full"
       />
-      <CaptureErrors
-        permissionError={recorder.error}
-        transcriptionError={state.transcriptionError}
-        canRetry={controller.canRetry}
-        onRetry={controller.retryVoice}
-        onDismiss={() => state.setTranscriptionError(null)}
-      />
+      <CaptureErrors permissionError={recorder.error} controller={controller} />
       {iosBuild && controller.native.drafts.length > 0 ? (
         <details className="rounded-card bg-surface-container-high px-4 py-3 text-left">
           <summary className="min-h-8 cursor-pointer font-semibold">Saved recordings ({controller.native.drafts.length})</summary>
@@ -123,6 +170,7 @@ function ComposeView({ controller }: { controller: CaptureController }) {
             {controller.native.drafts.map((draft) => (
               <li key={draft.id} className="space-y-2 border-t border-outline/30 pt-3">
                 <p className="text-sm">{new Date(draft.recordedAt).toLocaleString()} · {draft.state === 'review' ? 'Ready to review' : draft.state === 'interrupted' ? 'Interrupted' : 'Saved on iPhone'}</p>
+                {draft.transcript ? <p className="whitespace-pre-wrap text-sm text-on-surface-variant">{draft.transcript}</p> : null}
                 <div className="flex flex-wrap gap-2">
                   <Button variant="secondary" size="sm" onClick={() => void controller.processDraft(draft)}>{draft.state === 'interrupted' ? 'Use saved audio' : draft.state === 'review' ? 'Review' : 'Process'}</Button>
                   {draft.kind === 'voice' && draft.state !== 'interrupted' ? <Button variant="secondary" size="sm" onClick={() => void gustNative.play({ id: draft.id }).catch(() => controller.state.setTranscriptionError({ message: 'This recording could not play.', requestId: null, canRetry: false }))}>Play / Stop</Button> : null}
@@ -134,6 +182,7 @@ function ComposeView({ controller }: { controller: CaptureController }) {
           </ul>
         </details>
       ) : null}
+      {controller.browser.drafts.length > 0 ? <WaitingTranscripts controller={controller} /> : null}
       {mode === 'speak' ? (
         <div key="speak" className="animate-fade-in flex flex-1 flex-col items-center justify-center gap-2 text-center">
           <VoiceOrb state={recorder.isLoading ? 'starting' : 'idle'} stream={null} disabled={recorder.isLoading} onClick={() => void controller.startRecording()} label="Start recording" />
@@ -239,10 +288,8 @@ function ReviewView({ controller, tasks, handledCount, isLoading, olderPendingCo
         </EmptyState>
       ) : null}
       {iosBuild && controller.state.transcript ? <TranscriptEditor key={controller.state.reviewCaptureId} controller={controller} /> : null}
-      {iosBuild && controller.state.transcriptionError ? (
-        <CaptureErrors permissionError={null} transcriptionError={controller.state.transcriptionError}
-          canRetry={controller.canRetry} onRetry={controller.retryVoice} onDismiss={() => controller.state.setTranscriptionError(null)} />
-      ) : null}
+      <CaptureErrors permissionError={null} controller={controller} />
+      {controller.state.source ? <p className="px-1 text-xs text-on-surface-variant">{controller.state.source}</p> : null}
       <ExtractedTaskList tasks={tasks} onApprove={controller.review.approve} onDiscard={controller.review.discard} onOpen={controller.state.setEditTask} />
       {olderPendingCount > 0 ? (
         <button type="button" onClick={onOpenReview} className="flex w-full items-center gap-3 rounded-card bg-chip-amber/70 px-4 py-3 text-left font-body text-sm font-semibold text-chip-amber-ink outline-none transition-transform active:scale-[0.99]">
@@ -279,19 +326,20 @@ function useLaunchMode({ open, launchMode, controller, onConsumeLaunchMode }: { 
 }
 
 /** When extraction finishes or fails after the sheet was swiped away, offer a one-tap path back. */
-function useBackgroundCompletionNotice(open: boolean, phase: CapturePhase, count: number, failed: boolean, onReopen: () => void) {
+function useBackgroundCompletionNotice(open: boolean, phase: CapturePhase, count: number, failure: { waiting?: boolean } | null, onReopen: () => void) {
   const { showNotification } = useNotifications()
   const previousPhase = useRef(phase)
+  const waiting = failure?.waiting ?? false
   useEffect(() => {
     const wasProcessing = previousPhase.current === 'processing'
     previousPhase.current = phase
     if (open || !wasProcessing) return
     if (phase === 'review') {
       showNotification({ type: 'success', message: count > 0 ? `${count} ${count === 1 ? 'task is' : 'tasks are'} ready to review.` : 'Capture finished.', actionLabel: 'Review', onAction: onReopen })
-    } else if (phase === 'compose' && failed) {
-      showNotification({ type: 'error', message: 'Your capture could not be processed.', actionLabel: 'Open', onAction: onReopen })
+    } else if (phase === 'compose' && failure) {
+      showNotification({ type: waiting ? 'success' : 'error', message: waiting ? 'Saved. Gust will send it when you are back online.' : 'Your capture could not be processed.', actionLabel: 'Open', onAction: onReopen })
     }
-  }, [count, failed, onReopen, open, phase, showNotification])
+  }, [count, failure, onReopen, open, waiting, phase, showNotification])
 }
 
 /** The sheet blocks swipe and close while recording, but the back gesture can still hide it; never leave the mic on unseen. */
@@ -318,8 +366,10 @@ export function CaptureSheet({ controller, open, launchMode, onConsumeLaunchMode
   const reviewTasks = queries.extractedTasks.filter((task) => task.status === 'pending')
   const bulk = useBulkAction()
   useLaunchMode({ open, launchMode, controller, onConsumeLaunchMode })
-  const captureFailed = Boolean(controller.state.transcriptionError || (controller.mutations.text.isError && controller.state.textCaptureError))
-  useBackgroundCompletionNotice(open, phase, reviewTasks.length, captureFailed, onReopen)
+  const warmSpeech = controller.browser.warm
+  useEffect(() => { if (open) warmSpeech() }, [open, warmSpeech])
+  const captureFailure = controller.state.transcriptionError ?? (controller.mutations.text.isError && controller.state.textCaptureError ? {} : null)
+  useBackgroundCompletionNotice(open, phase, reviewTasks.length, captureFailure, onReopen)
   useStopRecordingWhenHidden(open, controller)
 
   const header = HEADERS[phase]

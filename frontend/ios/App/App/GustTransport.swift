@@ -340,7 +340,7 @@ final class GustTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable
         ("GET", "/health"),
         ("GET", "/auth/session(/bootstrap)?"), ("POST", "/auth/session/(login|dev-login|logout)"),
         ("PUT", "/auth/session/timezone"),
-        ("GET", "/(tasks|groups|captures/pending-tasks|settings/(notifications|agent-access|ai|apple-push))"),
+        ("GET", "/(tasks|groups|captures/pending-tasks|settings/(notifications|agent-access|ai|apple-push|voice))"),
         ("POST", "/(tasks|groups|captures/(text|voice))"),
         ("GET|PATCH|DELETE", "/tasks/\(identifier)"), ("PATCH|DELETE|PUT", "/groups/\(identifier)"),
         ("POST", "/tasks/\(identifier)/(complete|reopen|restore|subtasks)"),
@@ -350,7 +350,7 @@ final class GustTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable
         ("POST", "/captures/\(identifier)/extracted-tasks/(approve-all|discard-all)"),
         ("PATCH|PUT", "/captures/\(identifier)/extracted-tasks/\(identifier)"),
         ("POST", "/captures/\(identifier)/extracted-tasks/\(identifier)/(approve|discard)"),
-        ("GET", "/settings/agent-access/activity"), ("PUT", "/settings/(agent-access|ai|apple-push)"),
+        ("GET", "/settings/agent-access/activity"), ("PUT", "/settings/(agent-access|ai|apple-push|voice)"),
         ("POST", "/settings/(agent-access/tokens|apple-push/test)"),
         ("DELETE", "/settings/agent-access/tokens/\(identifier)"),
         ("PATCH", "/settings/notifications")

@@ -19,6 +19,7 @@ from app.api.routes import (
     health,
     notifications,
     tasks,
+    voice_settings,
 )
 from app.core.concurrency import run_blocking
 from app.core.errors import (
@@ -125,6 +126,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(apple_push.router, prefix="/settings/apple-push", tags=["apple-push"])
     app.include_router(ai_settings.router, prefix="/settings/ai", tags=["ai-settings"])
+    app.include_router(voice_settings.router, prefix="/settings/voice", tags=["voice-settings"])
     app.include_router(auth.router, prefix="/auth/session", tags=["auth-session"])
     app.include_router(captures.router, prefix="/captures", tags=["captures"])
     app.include_router(tasks.router, prefix="/tasks", tags=["tasks"])

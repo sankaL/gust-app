@@ -146,7 +146,10 @@ Users can independently disable either email digest in Settings. No other remind
 
 - **Capacitor iOS shell:** Bundles the mobile React interface (Sage light / Midnight dark themes) with native Swift recording, protected local storage, Keychain-backed cookie/CSRF transport, background file uploads, and APNs registration. Web landing, desktop routes, and service workers are excluded from the `ios` build.
 - **Recoverable brain dumps:** On iPhone, audio checkpoints to protected app storage every ~4 seconds and finalizes to a verified M4A before upload. Offline and interrupted captures remain locally playable, exportable, and retryable until the user completes review or explicitly discards them. Each iPhone capture uses a unique `(user_id, client_capture_id)` receipt and SHA-256 payload fingerprint so retries replay existing proposals instead of repeating paid AI work, and relative dates ("tomorrow") resolve against the recording date in the captured timezone. Capture text retention nulls expired transcripts after 7 days while preserving pending Review proposals until approved or discarded.
-- **Settings → AI & Voice:** Users independently choose allowlisted server-configured providers for dictation (direct ElevenLabs Scribe v3 by default with automatic fallback to OpenRouter ElevenLabs Scribe v2 if monthly credits run out, or OpenRouter Scribe v2 directly), task extraction (Muse Ember 1.1 default, Claude Haiku 5.5, or GPT Terra Latest via OpenRouter), group assignment (TypeSafe Jev default, OpenAI GPT-6 Luna Decisions, Google Gemini Decision 2 via the OpenRouter Decisions API, or the extraction model), and email brief summaries (Muse Ember 1.1 default, Claude Haiku 5.5, GPT Terra Latest, or formatted list without AI). Settings also displays local unresolved draft count and storage usage on iPhone.
+- **Settings → AI & Voice:** Users independently choose allowlisted server-configured providers for dictation (direct ElevenLabs Scribe v3 by default, or OpenRouter Scribe v2 directly; the same choice applies on iPhone and in the browser), task extraction (Muse Ember 1.1 default, Claude Haiku 5.5, or GPT Terra Latest via OpenRouter), group assignment (TypeSafe Jev default, OpenAI GPT-6 Luna Decisions, Google Gemini Decision 2 via the OpenRouter Decisions API, or the extraction model), and email brief summaries (Muse Ember 1.1 default, Claude Haiku 5.5, GPT Terra Latest, or formatted list without AI). Settings also displays local unresolved draft count and storage usage on iPhone.
+- **Backup cloud speech:** When both cloud providers are set up, a switch (on by default) lets Gust use OpenRouter Scribe v2 once if ElevenLabs reports that its credits ran out. No other failure moves a recording to a second paid provider. Review names the engine that was really used.
+- **Personalized vocabulary:** A switch (on by default) uses the account's group names and up to 40 saved words as recognition hints. ElevenLabs receives them with cloud recordings, at a small extra charge, and TinyASR uses the same list on the device. OpenRouter never receives them. Apple's recognizer accepts the list but showed no benefit in testing. Hints never include task text, email, contacts, or another account's data.
+- **On-device speech (gated by `LOCAL_SPEECH_ENABLED`, off by default):** Each account can choose, on each device, cloud speech, Apple speech (iOS 26 or later), or TinyASR (English, iPhone and capable browsers, about 35 MB downloaded only on request). With cloud speech selected, the account can also pick a ready on-device engine for recordings that end offline. The choice stays on the device and is fixed when a recording starts.
 - **Apple Push notifications (APNs):** Replaces Pushover on iPhone with server-side APNs alerts for per-task reminders (covering both app edits and Muse MCP writes while Gust is closed) plus optional daily and weekly alerts. Each alert has a short version (title, subtitle, and first body lines) and a long version that iOS shows when the alert is held. With **Show task details in notifications** on, a task reminder leads with the task title, time, and group, then holds the notes, checklist progress, and recurrence; daily and weekly alerts lead with section counts, then list the tasks; and the background "ready to review" alert lists the proposed tasks. With it off (the default), alerts carry only times and counts, never titles, notes, or group names. Tapping an alert opens the task directly by opaque task ID. Disconnecting Pushover preserves active Apple Push reminders, and signing out on iPhone unbinds the device installation.
 - **Redesigned email briefs:** Daily (8:30 AM Eastern) and weekly (Sunday 9:00 AM Eastern) emails use a single-column Sage/Midnight dark-mode-aware layout with no remote image or web-link dependencies. Each opens with its counts (due today and overdue, or done and still open), and the weekly adds a strip of tasks completed per day. Optional grounded highlights selected by Muse Ember 1.1 fall back cleanly to the formatted list and are left out when they would only repeat every task. Short-lived retry snapshots mean mail retries never regenerate AI summaries.
 
@@ -162,7 +165,7 @@ The PWA scope remains `/`, and its launch entry (`start_url`) is `/` so installe
 1. User opens the app and sees a large mic control.
 2. User taps once to start recording.
 3. User taps again to stop.
-4. App sends audio for transcription.
+4. App sends audio for transcription, or turns it into text on the device when on-device speech was chosen before recording.
 5. App displays the transcript for review and optional edit.
 6. User submits the transcript.
 7. Backend extracts tasks and writes validated tasks.
@@ -322,8 +325,12 @@ If a user deletes a custom group, they must choose a destination group for its o
 
 ### Transcription Contract
 
-- Voice input is transcribed server-side.
-- Raw audio is used only for transcription and is not retained after processing in v1.
+- Voice input is transcribed server-side by default, or on the device when the account chose on-device speech there.
+- On-device speech keeps the audio on the device. Its text still goes to Gust, which uses its AI services to find tasks. Settings explains this difference.
+- A recording made for on-device speech is never uploaded by a retry, restart, settings change, or returning connection. If it cannot be read, the user can retry, type, discard, or explicitly choose the cloud.
+- Text heard on the device is saved before it is sent. It can be edited until the first send. After that a retry repeats the same text, time, and capture ID, so it cannot create a second capture.
+- Offline, the user sees the saved transcript or recording, and Gust sends it when the connection returns.
+- Raw audio is used only for transcription and is not retained by the server after processing in v1.
 - The transcription result is shown to the user before extraction.
 
 ### Extraction Contract
@@ -509,7 +516,7 @@ V1 behavior:
 ## Privacy and Data Handling
 
 - Auth tokens must not be stored in browser localStorage.
-- Raw audio is not retained after transcription.
+- Raw audio is not retained on the server after transcription. On-device speech never sends it.
 - Transcripts may be retained temporarily for troubleshooting and replay of a failed extraction flow, but only for a bounded retention period.
 - The initial retention target is 7 days for capture records.
 - Logs must not contain auth tokens, raw provider payloads, or full transcript text.

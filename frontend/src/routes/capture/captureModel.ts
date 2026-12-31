@@ -1,9 +1,15 @@
 import { ApiError, type ExtractedTask } from '../../lib/api'
+import { asSpeechError } from '../../lib/speech/engines'
+import { OfflineCaptureError } from './captureSpeech'
 
 export type CaptureErrorState = {
   message: string
   requestId: string | null
   canRetry: boolean
+  /** The capture is safe and only waiting for a connection. */
+  waiting?: boolean
+  /** On-device speech failed before anything was sent, so the owner may choose the cloud instead. */
+  offerCloud?: boolean
 }
 
 export function captureErrorMessage(error: unknown, fallback: string): string {
@@ -15,6 +21,13 @@ const ADMIN_ACTION_ERROR_CODES = new Set(['ai_service_quota_exceeded', 'config_m
 const ADMIN_ACTION_FALLBACK_MESSAGE = "Gust's AI service is unavailable right now. Please contact the administrator."
 
 export function buildVoiceCaptureError(error: unknown): CaptureErrorState {
+  if (error instanceof OfflineCaptureError) {
+    return { message: error.message, requestId: null, canRetry: true, waiting: true }
+  }
+  const speech = asSpeechError(error)
+  if (speech) {
+    return { message: speech.message, requestId: null, canRetry: true, offerCloud: speech.code !== 'alreadySent' }
+  }
   if (!(error instanceof ApiError)) {
     return { message: 'Transcription failed. Please retry the same recording.', requestId: null, canRetry: true }
   }

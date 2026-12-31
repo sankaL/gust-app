@@ -53,7 +53,7 @@ export function createAudioRecorder(
     if (settled) return
     settled = true
     const mimeType = recorder.mimeType || 'audio/webm'
-    const fileExtension = mimeType.includes('mp4') ? 'mp4' : 'webm'
+    const fileExtension = mimeType.includes('mp4') ? 'mp4' : mimeType.includes('ogg') ? 'ogg' : 'webm'
     stopMediaStream(stream)
     onComplete({
       blob: new Blob(chunks, { type: mimeType }),

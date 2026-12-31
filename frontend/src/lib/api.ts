@@ -25,6 +25,8 @@ export type CaptureReviewResponse = {
   status: string
   transcript_text: string
   extracted_tasks: ExtractedTask[]
+  /** The engine that produced a voice transcript. Null for typed captures. */
+  transcription?: { provider: string; model: string | null; fallback_reason: string | null } | null
 }
 
 export type SubmitCaptureResponse = {
@@ -266,15 +268,24 @@ export function logoutSession(csrfToken: string): Promise<{ signed_out: boolean 
   )
 }
 
+type DeviceSpeechFields = {
+  client_capture_id: string
+  recorded_at: string
+  recorded_timezone: string
+  local_engine: 'tinyasr'
+  retry_failed: boolean
+}
+
 export function createTextCapture(
   text: string,
-  csrfToken: string
+  csrfToken: string,
+  speech?: DeviceSpeechFields
 ): Promise<CaptureReviewResponse> {
   return apiRequest<CaptureReviewResponse>(
     '/captures/text',
     {
       method: 'POST',
-      body: JSON.stringify({ text })
+      body: JSON.stringify({ text, ...speech })
     },
     csrfToken
   )
@@ -733,6 +744,25 @@ export function getAISettings(): Promise<AISettings> {
 
 export function saveAISettings(selection: AISelection, csrf: string): Promise<AISettings> {
   return apiRequest('/settings/ai', { method: 'PUT', body: JSON.stringify(selection) }, csrf)
+}
+
+export type VoicePreferences = {
+  cloud_fallback: boolean
+  personalized_vocabulary: boolean
+  saved_terms: string[]
+}
+export type VoiceSettings = VoicePreferences & {
+  cloud_fallback_available: boolean
+  local_speech_enabled: boolean
+  hints: string[]
+}
+
+export function getVoiceSettings(): Promise<VoiceSettings> {
+  return apiRequest('/settings/voice')
+}
+
+export function saveVoiceSettings(preferences: VoicePreferences, csrf: string): Promise<VoiceSettings> {
+  return apiRequest('/settings/voice', { method: 'PUT', body: JSON.stringify(preferences) }, csrf)
 }
 
 export type AppleSettings = {

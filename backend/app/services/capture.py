@@ -6,7 +6,7 @@ import logging
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
@@ -56,6 +56,11 @@ from app.db.repositories import (
     update_capture,
 )
 from app.services.apple_push import get_installation
+from app.services.cloud_transcription import (
+    CloudVoiceContext,
+    TranscriptionClient,
+    transcribe_in_cloud,
+)
 from app.services.extraction import (
     ClaudeExtractionService,
     ExtractionProviderAccountError,
@@ -98,10 +103,10 @@ from app.services.task_rules import (
 from app.services.task_service import TaskService
 from app.services.transcription import (
     ElevenLabsTranscriptionService,
-    OpenRouterTranscriptionService,
     TranscriptionResult,
     TranscriptionServiceError,
 )
+from app.services.voice_settings import load_voice_settings_in_connection
 
 logger = logging.getLogger("gust.api")
 
@@ -115,14 +120,8 @@ _ADMIN_ACTION_EXTRACTION_ERRORS = (
 )
 
 
-class TranscriptionClient(Protocol):
-    async def transcribe(
-        self,
-        *,
-        audio_bytes: bytes,
-        filename: str,
-        content_type: str,
-    ) -> TranscriptionResult: ...
+# Recognizers that run on the user's own device. Gust receives their text, never the audio.
+LocalSpeechEngine = Literal["apple_speech", "tinyasr"]
 
 
 class ExtractionClient(Protocol):
@@ -134,6 +133,25 @@ class ExtractionClient(Protocol):
 
 
 @dataclass
+class TranscriptionSource:
+    """The engine that produced a voice transcript, for display."""
+
+    provider: str
+    model: str | None
+    fallback_reason: str | None
+
+
+def _transcription_source(capture: CaptureRecord) -> TranscriptionSource | None:
+    if capture.transcription_provider is None:
+        return None
+    return TranscriptionSource(
+        provider=capture.transcription_provider,
+        model=capture.transcription_model,
+        fallback_reason=capture.transcription_fallback_reason,
+    )
+
+
+@dataclass
 class ReviewCaptureResult:
     capture_id: str
     status: str
@@ -141,6 +159,7 @@ class ReviewCaptureResult:
     extracted_tasks: list[ExtractedTaskRecord] = field(default_factory=list)
     # Wording for the alert the iPhone app shows when the capture finishes in the background.
     alert: PushMessage | None = None
+    transcription: TranscriptionSource | None = None
 
 
 @dataclass
@@ -203,9 +222,11 @@ class CaptureService:
         transcription_service: TranscriptionClient,
         extraction_service: ExtractionClient,
         staging_service: StagingService,
+        elevenlabs_service: TranscriptionClient | None = None,
     ) -> None:
         self.settings = settings
         self.transcription_service = transcription_service
+        self.elevenlabs_service = elevenlabs_service or ElevenLabsTranscriptionService(settings)
         self.extraction_service = extraction_service
         self.staging_service = staging_service
         self.last_extraction_attempt_count = 0
@@ -254,12 +275,13 @@ class CaptureService:
                 )
                 context_load = asyncio.ensure_future(self._load_extraction_context_async(user_id))
                 try:
-                    with timed_stage("capture.transcription"):
-                        transcription = await self.transcription_service.transcribe(
-                            audio_bytes=audio_bytes,
-                            filename=validated_filename,
-                            content_type=validated_content_type,
-                        )
+                    voice_context = await self._load_cloud_voice_context(user_id)
+                    transcription = await self._transcribe_audio(
+                        context=voice_context,
+                        audio_bytes=audio_bytes,
+                        filename=validated_filename,
+                        content_type=validated_content_type,
+                    )
                 except BaseException as exc:
                     capture_result, _ = await asyncio.gather(
                         capture_create, context_load, return_exceptions=True
@@ -344,7 +366,38 @@ class CaptureService:
             status=updated.status,
             transcript_text=updated.transcript_text or "",
             extracted_tasks=extracted_tasks,
+            transcription=_transcription_source(updated),
         )
+
+    @blocking
+    def _load_cloud_voice_context(
+        self, user_id: str, selection: ModelSelection | None = None
+    ) -> CloudVoiceContext:
+        with user_connection_scope(self.settings.database_url, user_id=user_id) as connection:
+            voice, hints = load_voice_settings_in_connection(connection, user_id)
+            chosen = selection or load_selection_in_connection(connection, self.settings, user_id)
+        return CloudVoiceContext(selection=chosen, voice=voice, hints=hints)
+
+    async def _transcribe_audio(
+        self,
+        *,
+        context: CloudVoiceContext,
+        audio_bytes: bytes,
+        filename: str,
+        content_type: str,
+        capture_id: str | None = None,
+    ) -> TranscriptionResult:
+        with timed_stage("capture.transcription"):
+            return await transcribe_in_cloud(
+                settings=self.settings,
+                openrouter=self.transcription_service,
+                elevenlabs=self.elevenlabs_service,
+                context=context,
+                audio_bytes=audio_bytes,
+                filename=filename,
+                content_type=content_type,
+                capture_id=capture_id,
+            )
 
     def _prepare_ios_input(
         self,
@@ -386,16 +439,26 @@ class CaptureService:
         retry_failed: bool,
         audio: bytes | None = None,
         text: str | None = None,
+        local_engine: LocalSpeechEngine | None = None,
     ) -> ReviewCaptureResult:
-        """Reserve the owner's client ID before any paid work and recover by stage."""
+        """Reserve the owner's client ID before any paid work and recover by stage.
+
+        `local_engine` marks text that a recognizer on the user's device heard, so the capture
+        keeps its voice origin without counting as a cloud transcription.
+        """
         recorded_date, text, fingerprint = self._prepare_ios_input(
             recorded_at=recorded_at, timezone=timezone, audio=audio, text=text
         )
         try:
             async with self._capture_lock(user_id=user_id, action="capture_ios"):
                 capture, reserved = await self._reserve_ios_capture(
-                    user_id=user_id, client_id=client_id, fingerprint=fingerprint, text=text
+                    user_id=user_id,
+                    client_id=client_id,
+                    fingerprint=fingerprint,
+                    text=text,
+                    local_engine=local_engine,
                 )
+                source = _transcription_source(capture)
                 proposals = await self.staging_service.list_extracted_tasks(
                     user_id=user_id, capture_id=capture.id, status="pending"
                 )
@@ -408,14 +471,22 @@ class CaptureService:
                     if capture.status == "ready_for_review":
                         alert = await self._capture_alert(user_id, proposals, timezone)
                     return ReviewCaptureResult(
-                        capture.id, capture.status, capture.transcript_text or "", proposals, alert
+                        capture.id,
+                        capture.status,
+                        capture.transcript_text or "",
+                        proposals,
+                        alert,
+                        source,
                     )
                 if not retry_failed and capture.status in {
                     "transcription_failed",
                     "extraction_failed",
                 }:
                     return ReviewCaptureResult(
-                        capture.id, capture.status, capture.transcript_text or "", []
+                        capture.id,
+                        capture.status,
+                        capture.transcript_text or "",
+                        transcription=source,
                     )
                 if not reserved and not retry_failed and capture.status == "pending_transcription":
                     return ReviewCaptureResult(capture.id, "transcription_failed", "", [])
@@ -445,7 +516,13 @@ class CaptureService:
 
     @blocking
     def _reserve_ios_capture(
-        self, *, user_id: str, client_id: str, fingerprint: str, text: str | None
+        self,
+        *,
+        user_id: str,
+        client_id: str,
+        fingerprint: str,
+        text: str | None,
+        local_engine: LocalSpeechEngine | None,
     ) -> tuple[CaptureRecord, bool]:
         available = options(self.settings)
         with user_connection_scope(self.settings.database_url, user_id=user_id) as connection:
@@ -467,7 +544,8 @@ class CaptureService:
                 client_capture_id=client_id,
                 payload_fingerprint=fingerprint,
                 ai_selection=selection.model_dump(),
-                input_type="text" if text is not None else "voice",
+                input_type="voice" if text is None or local_engine is not None else "text",
+                transcription_provider=local_engine,
                 status="ready_for_review" if text is not None else "pending_transcription",
                 transcript_text=text,
                 expires_at=datetime.now(UTC) + timedelta(days=self.settings.capture_retention_days),
@@ -525,15 +603,15 @@ class CaptureService:
             if audio is None or selection.dictation not in available["dictation"]:
                 raise InvalidConfigurationError("The selected dictation provider is unavailable.")
             try:
-                result = await self._transcribe_ios_audio(
+                result = await self._transcribe_audio(
+                    context=await self._load_cloud_voice_context(user_id, selection),
+                    audio_bytes=audio,
+                    filename="capture.m4a",
+                    content_type="audio/mp4",
                     capture_id=capture.id,
-                    user_id=user_id,
-                    selection=selection,
-                    available_dictation=available["dictation"],
-                    audio=audio,
                 )
                 transcript = self._normalize_transcript_text(result.transcript_text)
-                await asyncio.to_thread(
+                capture = await asyncio.to_thread(
                     self._save_transcript,
                     user_id=user_id,
                     capture_id=capture.id,
@@ -582,7 +660,12 @@ class CaptureService:
                 status="extraction_failed",
                 error_code=str(error_code),
             )
-            return ReviewCaptureResult(capture.id, "extraction_failed", transcript, [])
+            return ReviewCaptureResult(
+                capture.id,
+                "extraction_failed",
+                transcript,
+                transcription=_transcription_source(capture),
+            )
         decision_model = DECISION_MODELS.get(selection.categorization)
         if decision_model is not None:
             await categorize(
@@ -602,51 +685,14 @@ class CaptureService:
         )
         await self._finish_ios_capture(capture)
         alert = await self._capture_alert(user_id, staged, timezone)
-        return ReviewCaptureResult(capture.id, "ready_for_review", transcript, staged, alert)
-
-    async def _transcribe_openrouter_scribe(self, audio: bytes) -> TranscriptionResult:
-        if isinstance(self.transcription_service, OpenRouterTranscriptionService):
-            return await self.transcription_service.transcribe(
-                audio_bytes=audio,
-                filename="capture.m4a",
-                content_type="audio/mp4",
-                model="elevenlabs/scribe-v2",
-            )
-        return await self.transcription_service.transcribe(
-            audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
+        return ReviewCaptureResult(
+            capture.id,
+            "ready_for_review",
+            transcript,
+            staged,
+            alert,
+            _transcription_source(capture),
         )
-
-    async def _transcribe_ios_audio(
-        self,
-        *,
-        capture_id: str,
-        user_id: str,
-        selection: ModelSelection,
-        available_dictation: list[str],
-        audio: bytes,
-    ) -> TranscriptionResult:
-        if selection.dictation != "elevenlabs":
-            return await self._transcribe_openrouter_scribe(audio)
-        elevenlabs = ElevenLabsTranscriptionService(self.settings)
-        try:
-            return await elevenlabs.transcribe(
-                audio_bytes=audio, filename="capture.m4a", content_type="audio/mp4"
-            )
-        except TranscriptionServiceError as exc:
-            if (
-                exc.failure_reason == "quota_exceeded"
-                and "openrouter_scribe" in available_dictation
-            ):
-                logger.warning(
-                    "elevenlabs_quota_fallback_to_openrouter",
-                    extra={
-                        "event": "elevenlabs_quota_fallback_to_openrouter",
-                        "capture_id": capture_id,
-                        "user_id": user_id,
-                    },
-                )
-                return await self._transcribe_openrouter_scribe(audio)
-            raise
 
     def _extraction_capture_service(self, selection: ModelSelection) -> CaptureService:
         if selection.extraction == "claude" or not isinstance(
@@ -657,6 +703,7 @@ class CaptureService:
         return CaptureService(
             settings=self.settings,
             transcription_service=self.transcription_service,
+            elevenlabs_service=self.elevenlabs_service,
             extraction_service=OpenRouterChatExtractionService(self.settings, model=model),
             staging_service=self.staging_service,
         )
@@ -1540,6 +1587,11 @@ class CaptureService:
                 transcript_text=transcript_text,
                 transcription_provider=transcription.provider,
                 transcription_latency_ms=transcription.latency_ms,
+                transcription_model=transcription.model,
+                transcription_fallback_reason=transcription.fallback_reason,
+                transcription_request_count=transcription.request_count,
+                transcription_cost_usd=transcription.estimated_cost_usd,
+                audio_duration_ms=transcription.audio_duration_ms,
                 error_code=None,
             )
         if updated is None:

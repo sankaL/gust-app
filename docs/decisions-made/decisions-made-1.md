@@ -1,5 +1,16 @@
 # Decisions Made
 
+## 2026-12-31 18:50 EST
+
+- **One cloud speech policy for every client:** `cloud_transcription.py` is the only code that picks a provider. The browser used to go straight to OpenRouter whatever Settings showed. It now honors the same saved choice as the iPhone. Only a confirmed ElevenLabs quota error may use OpenRouter Scribe v2, once, and the owner can switch that off. Authentication errors, silence, and timeouts never reach a second paid provider.
+- **On-device speech is decided at the draft, and the draft is frozen before the first request:** The engine is stamped when recording starts, the first transcript is final, and a mark is saved before any request leaves. After that mark neither engine nor text can change, because the server ties one payload to one capture ID. The mark is undone only for errors that prove no connection was made. Local audio reaches the cloud only through an explicit "Use cloud instead" confirmation.
+- **On-device text reuses `/captures/text`:** A `local_engine` field records where the text came from, so these captures stay voice captures in review and reporting, with no provider cost.
+- **Model files come from a pinned public address, not from Gust:** The plan asked for self-hosted files. The production web host was retired on 2026-12-18, and the marketing site has a 25 MB file limit, so both clients download from one pinned Hugging Face revision and refuse anything whose SHA-256 differs. The engine code itself ships with each client. Moving to Gust storage later means changing one URL in two files.
+- **Apple Speech only on iOS 26 or later:** Older iPhones mark it unavailable and can use TinyASR, instead of adding a second, older Apple API with weaker on-device guarantees.
+- **English only for now:** The pinned pack covers English, Russian, and Ukrainian, and Gust asks for English.
+- **Vocabulary is on by default:** Group names and saved words fixed "Kalo" and "Parley" without inserting them into unrelated sentences. The cost is about $0.05 per audio hour on top of $0.20, and group names are shared with ElevenLabs. Apple's recognizers accepted the list but ignored it in tests, and Settings says so.
+- **On-device speech ships off:** `LOCAL_SPEECH_ENABLED` defaults to false. Turning it off later hides the choice but never redirects a device that already uses it.
+
 ## 2026-12-27 13:31 EST
 
 - **iPhone alerts carry a short and a long version in one standard alert:** The title, subtitle, and first body lines are the short version, and iOS shows the full body when the alert is held. This was chosen over a Notification Content Extension, which would add a second signed target to maintain and only work after an app update. All wording lives in `push_messages.py`, including the on-device "ready to review" alert, whose text the server returns in the iPhone capture response as `alert`. Bodies are cut at whole lines to stay inside Apple's 4,096-byte payload limit.

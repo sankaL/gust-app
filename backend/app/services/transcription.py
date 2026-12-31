@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
+from math import isfinite
 from time import perf_counter
 from typing import Literal
 
@@ -45,9 +47,22 @@ _QUOTA_ERROR_CODES = frozenset(
         "character_limit_exceeded",
     }
 )
-# OpenRouter infers the audio format from the upload's extension. Browser recorders on iOS emit
-# audio-only MP4, which is the m4a container, so name it that way.
-_UPLOAD_EXTENSION_ALIASES = {"mp4": "m4a"}
+# Providers infer the audio format from the upload's extension, so name each upload after the
+# container it really is. Audio-only MP4 (iPhone, Safari) is the m4a container.
+_UPLOAD_EXTENSIONS = {
+    "audio/webm": "webm",
+    "audio/mp4": "m4a",
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/ogg": "ogg",
+}
+
+OPENROUTER_SCRIBE_MODEL = "elevenlabs/scribe-v2"
+ELEVENLABS_SCRIBE_MODEL = "scribe_v3"
+# ElevenLabs list price per hour of batch audio, read 2026-12-31. Used for estimates only.
+_ELEVENLABS_USD_PER_HOUR = 0.20
+_ELEVENLABS_KEYTERMS_USD_PER_HOUR = 0.05
 
 
 @dataclass
@@ -55,6 +70,12 @@ class TranscriptionResult:
     transcript_text: str
     provider: str
     latency_ms: int
+    model: str | None = None
+    audio_duration_ms: int | None = None
+    estimated_cost_usd: float | None = None
+    # Paid provider requests behind this transcript, and why more than one was needed.
+    request_count: int = 1
+    fallback_reason: str | None = None
 
 
 class TranscriptionServiceError(Exception):
@@ -83,7 +104,7 @@ def build_transcription_http_client(settings: Settings) -> httpx.AsyncClient:
 
 
 class OpenRouterTranscriptionService:
-    """Synchronous single-request transcription via OpenRouter (ElevenLabs Scribe v2)."""
+    """Single-request transcription via OpenRouter (ElevenLabs Scribe v2)."""
 
     provider_name = "openrouter"
 
@@ -100,8 +121,7 @@ class OpenRouterTranscriptionService:
 
     def ensure_configured(self, *, model: str | None = None) -> None:
         api_key = (self.settings.openrouter_api_key or "").strip()
-        resolved_model = (model if model is not None else self.settings.transcription_model).strip()
-        if not api_key or not resolved_model:
+        if not api_key or not self._model_name(model):
             raise ConfigurationError(
                 "Voice transcription is not configured. Please contact the administrator."
             )
@@ -113,6 +133,7 @@ class OpenRouterTranscriptionService:
         filename: str,
         content_type: str,
         model: str | None = None,
+        keyterms: Sequence[str] = (),
     ) -> TranscriptionResult:
         self.ensure_configured(model=model)
         started_at = perf_counter()
@@ -120,7 +141,12 @@ class OpenRouterTranscriptionService:
         try:
             if self._client is not None:
                 response = await self._post(
-                    self._client, audio_bytes, filename, content_type, model=model
+                    self._client,
+                    audio_bytes,
+                    filename,
+                    content_type,
+                    model=model,
+                    keyterms=keyterms,
                 )
             else:
                 async with httpx.AsyncClient(
@@ -128,7 +154,12 @@ class OpenRouterTranscriptionService:
                     transport=self._transport,
                 ) as client:
                     response = await self._post(
-                        client, audio_bytes, filename, content_type, model=model
+                        client,
+                        audio_bytes,
+                        filename,
+                        content_type,
+                        model=model,
+                        keyterms=keyterms,
                     )
         except httpx.TimeoutException as exc:
             raise TranscriptionServiceError(
@@ -147,18 +178,37 @@ class OpenRouterTranscriptionService:
             ) from exc
 
         try:
-            transcript_text = self._transcript_text(response)
+            transcript_text, payload = self._transcript_payload(response)
         except TranscriptionServiceError as exc:
             self._log_provider_failure(
                 exc, filename=filename, content_type=content_type, audio_size=len(audio_bytes)
             )
             raise
 
+        duration_seconds, cost_usd = self._usage(payload, keyterms=keyterms)
         return TranscriptionResult(
             transcript_text=transcript_text,
             provider=self.provider_name,
             latency_ms=int((perf_counter() - started_at) * 1000),
+            model=self._model_name(model),
+            audio_duration_ms=(
+                round(duration_seconds * 1000) if duration_seconds is not None else None
+            ),
+            estimated_cost_usd=cost_usd,
         )
+
+    def _model_name(self, model: str | None) -> str:
+        return (model if model is not None else self.settings.transcription_model).strip()
+
+    def _usage(
+        self, payload: dict[str, object], *, keyterms: Sequence[str]
+    ) -> tuple[float | None, float | None]:
+        """Billed audio seconds and USD cost, when the provider reports them."""
+        del keyterms
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            return None, None
+        return _non_negative_number(usage.get("seconds")), _non_negative_number(usage.get("cost"))
 
     async def _post(
         self,
@@ -168,18 +218,20 @@ class OpenRouterTranscriptionService:
         content_type: str,
         *,
         model: str | None = None,
+        keyterms: Sequence[str] = (),
     ) -> httpx.Response:
+        # OpenRouter's Scribe v2 endpoint does not accept keyterms, so hints are left out.
+        del keyterms
         api_key = (self.settings.openrouter_api_key or "").strip()
-        resolved_model = (model if model is not None else self.settings.transcription_model).strip()
         return await client.post(
             self.settings.openrouter_transcription_url,
             headers={"Authorization": f"Bearer {api_key}"},
-            data={"model": resolved_model},
-            files={"file": (_upload_filename(filename), audio_bytes, content_type)},
+            data={"model": self._model_name(model)},
+            files={"file": (_upload_filename(filename, content_type), audio_bytes, content_type)},
             timeout=self.settings.transcription_timeout_seconds,
         )
 
-    def _transcript_text(self, response: httpx.Response) -> str:
+    def _transcript_payload(self, response: httpx.Response) -> tuple[str, dict[str, object]]:
         if response.status_code >= 400:
             raise self._provider_error(response)
         try:
@@ -200,7 +252,7 @@ class OpenRouterTranscriptionService:
                 "Transcription provider returned an empty transcript.",
                 failure_reason="no_speech",
             )
-        return transcript_text.strip()
+        return transcript_text.strip(), payload
 
     def _provider_error(self, response: httpx.Response) -> Exception:
         status_code = response.status_code
@@ -288,11 +340,17 @@ def _provider_error_details(response: httpx.Response) -> tuple[str, str | None, 
     )
 
 
-def _upload_filename(filename: str) -> str:
-    extension = _filename_extension(filename)
-    if extension in _UPLOAD_EXTENSION_ALIASES:
-        return f"{filename.rsplit('.', maxsplit=1)[0]}.{_UPLOAD_EXTENSION_ALIASES[extension]}"
-    return filename
+def _non_negative_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if isfinite(value) and value >= 0 else None
+
+
+def _upload_filename(filename: str, content_type: str) -> str:
+    extension = _UPLOAD_EXTENSIONS.get(content_type.split(";", maxsplit=1)[0].strip().lower())
+    if extension is None or _filename_extension(filename) == extension:
+        return filename
+    return f"{filename.rsplit('.', maxsplit=1)[0]}.{extension}"
 
 
 def _filename_extension(filename: str) -> str | None:
@@ -316,6 +374,19 @@ class ElevenLabsTranscriptionService(OpenRouterTranscriptionService):
         ):
             raise InvalidConfigurationError("ElevenLabs transcription is unavailable.")
 
+    def _model_name(self, model: str | None) -> str:
+        del model
+        return ELEVENLABS_SCRIBE_MODEL
+
+    def _usage(
+        self, payload: dict[str, object], *, keyterms: Sequence[str]
+    ) -> tuple[float | None, float | None]:
+        seconds = _non_negative_number(payload.get("audio_duration_secs"))
+        if seconds is None:
+            return None, None
+        hourly = _ELEVENLABS_USD_PER_HOUR + (_ELEVENLABS_KEYTERMS_USD_PER_HOUR if keyterms else 0)
+        return seconds, seconds / 3600 * hourly
+
     async def _post(
         self,
         client: httpx.AsyncClient,
@@ -324,16 +395,23 @@ class ElevenLabsTranscriptionService(OpenRouterTranscriptionService):
         content_type: str,
         *,
         model: str | None = None,
+        keyterms: Sequence[str] = (),
     ) -> httpx.Response:
         del model
         key = self.settings.elevenlabs_api_key
         raw = key.get_secret_value().strip() if key is not None else ""
         if not raw:
             raise InvalidConfigurationError("ElevenLabs transcription is unavailable.")
+        fields: dict[str, str | list[str]] = {
+            "model_id": ELEVENLABS_SCRIBE_MODEL,
+            "timestamps_granularity": "none",
+        }
+        if keyterms:
+            fields["keyterms"] = list(keyterms)
         return await client.post(
             "https://api.elevenlabs.io/v1/speech-to-text",
             headers={"xi-api-key": raw},
-            data={"model_id": "scribe_v3", "timestamps_granularity": "none"},
-            files={"file": (_upload_filename(filename), audio_bytes, content_type)},
+            data=fields,
+            files={"file": (_upload_filename(filename, content_type), audio_bytes, content_type)},
             timeout=self.settings.transcription_timeout_seconds,
         )

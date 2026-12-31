@@ -1,6 +1,7 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core'
 
 import { getAppConfig } from './config'
+import type { DeviceVoice, LocalEngine, SpeechEngine } from './speech/engines'
 
 export const iosBuild = import.meta.env.MODE === 'ios'
 
@@ -10,7 +11,13 @@ export type NativeDraft = {
   kind: 'voice' | 'text'
   state: 'interrupted' | 'saved' | 'review'
   captureId?: string
+  /** Chosen when the recording started. Only voice drafts have one. */
+  engine?: SpeechEngine
+  transcript?: string
+  /** True once a request for this draft may have reached the server. */
+  uploadStarted?: boolean
 }
+type NativeEvent = { level?: number; seconds?: number; saveError?: boolean; engine?: LocalEngine; percent?: number }
 export type NativeResponse = { status: number; body: string; requestId?: string }
 export type NativeBootstrapPeek = {
   hasSession: boolean
@@ -42,7 +49,14 @@ export const gustNative = registerPlugin<{
   takePushTask(): Promise<{ taskId?: string; openReview?: boolean }>
   pushState(): Promise<PushState>
   haptic(options: { style: 'success' | 'error' | 'warning' | 'light' }): Promise<void>
-  addListener(event: 'interrupted' | 'level' | 'pushChanged', listener: (event: { level?: number; seconds?: number; saveError?: boolean }) => void): Promise<PluginListenerHandle>
+  voiceState(): Promise<DeviceVoice>
+  setVoiceConfig(options: { engine?: SpeechEngine; offlineFallback?: LocalEngine | 'none'; hints?: string[] }): Promise<DeviceVoice>
+  downloadVoice(options: { engine: LocalEngine }): Promise<DeviceVoice>
+  cancelVoiceDownload(): Promise<void>
+  removeVoice(): Promise<DeviceVoice>
+  transcribe(options: { id: string; engine?: LocalEngine }): Promise<NativeDraft>
+  switchToCloud(options: { id: string }): Promise<NativeDraft>
+  addListener(event: 'interrupted' | 'level' | 'pushChanged' | 'voiceDownload', listener: (event: NativeEvent) => void): Promise<PluginListenerHandle>
 }>('GustNative')
 
 export function nativeLocalPort() {

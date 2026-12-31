@@ -80,6 +80,8 @@ class CaptureRecord:
     payload_fingerprint: str | None = None
     ai_selection: dict[str, str] | None = None
     processing_finished: bool = False
+    transcription_model: str | None = None
+    transcription_fallback_reason: str | None = None
 
 
 @dataclass
@@ -277,6 +279,8 @@ def _row_to_capture(row: sa.Row) -> CaptureRecord:
         payload_fingerprint=row.payload_fingerprint,
         ai_selection=row.ai_selection,
         processing_finished=row.processing_finished,
+        transcription_model=row.transcription_model,
+        transcription_fallback_reason=row.transcription_fallback_reason,
     )
 
 
@@ -984,6 +988,11 @@ def update_capture(
     transcript_edited_text: str | None = None,
     transcription_provider: str | None = None,
     transcription_latency_ms: int | None = None,
+    transcription_model: str | None = None,
+    transcription_fallback_reason: str | None = None,
+    transcription_request_count: int | None = None,
+    transcription_cost_usd: float | None = None,
+    audio_duration_ms: int | None = None,
     extraction_attempt_count: int | None = None,
     tasks_created_count: int | None = None,
     tasks_skipped_count: int | None = None,
@@ -997,6 +1006,11 @@ def update_capture(
         "transcript_edited_text": transcript_edited_text,
         "transcription_provider": transcription_provider,
         "transcription_latency_ms": transcription_latency_ms,
+        "transcription_model": transcription_model,
+        "transcription_fallback_reason": transcription_fallback_reason,
+        "transcription_request_count": transcription_request_count,
+        "transcription_cost_usd": transcription_cost_usd,
+        "audio_duration_ms": audio_duration_ms,
         "extraction_attempt_count": extraction_attempt_count,
         "tasks_created_count": tasks_created_count,
         "tasks_skipped_count": tasks_skipped_count,

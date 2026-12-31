@@ -21,6 +21,8 @@
 		F10000000000000000000002 /* GustRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000002; };
 		F10000000000000000000003 /* GustPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000003; };
 		F10000000000000000000004 /* GustBackgroundUpload.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
+		F10000000000000000000006 /* GustSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000006; };
+		F10000000000000000000007 /* TinyASR.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F00000000000000000000007; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -40,6 +42,8 @@
 		F00000000000000000000003 /* GustPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GustPlugin.swift; sourceTree = "<group>"; };
 		F00000000000000000000004 /* GustBackgroundUpload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GustBackgroundUpload.swift; sourceTree = "<group>"; };
 		F00000000000000000000005 /* GustPush.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = GustPush.entitlements; sourceTree = "<group>"; };
+		F00000000000000000000006 /* GustSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GustSpeech.swift; sourceTree = "<group>"; };
+		F00000000000000000000007 /* TinyASR.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = TinyASR.xcframework; path = ../TinyASR.xcframework; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -48,6 +52,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				4D22ABE92AF431CB00220026 /* CapApp-SPM in Frameworks */,
+				F10000000000000000000007 /* TinyASR.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -58,6 +63,7 @@
 			isa = PBXGroup;
 			children = (
 				504EC3061FED79650016851F /* App */,
+				F00000000000000000000007 /* TinyASR.xcframework */,
 				504EC3051FED79650016851F /* Products */,
 			);
 			sourceTree = "<group>";
@@ -81,6 +87,7 @@
 				F00000000000000000000004 /* GustBackgroundUpload.swift */,
 				F00000000000000000000003 /* GustPlugin.swift */,
 				F00000000000000000000002 /* GustRecorder.swift */,
+				F00000000000000000000006 /* GustSpeech.swift */,
 				F00000000000000000000001 /* GustTransport.swift */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3101FED79650016851F /* LaunchScreen.storyboard */,
@@ -179,6 +186,7 @@
 				F10000000000000000000004 /* GustBackgroundUpload.swift in Sources */,
 				F10000000000000000000003 /* GustPlugin.swift in Sources */,
 				F10000000000000000000002 /* GustRecorder.swift in Sources */,
+				F10000000000000000000006 /* GustSpeech.swift in Sources */,
 				F10000000000000000000001 /* GustTransport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

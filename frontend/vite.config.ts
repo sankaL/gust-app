@@ -7,6 +7,9 @@ export default defineConfig(({ mode }) => ({
     ...(mode === 'ios' ? [{
       name: 'gust-ios-assets',
       enforce: 'pre' as const,
+      // The iPhone app has native speech engines, so the browser recognizer and its download access stay out.
+      load: (id: string) => id.endsWith('/src/lib/speech/webSpeech.ts') ? 'export {}' : undefined,
+      transformIndexHtml: (html: string) => html.replace(' https://huggingface.co https://*.hf.co', ''),
       transform(source: string, id: string) {
         if (!id.endsWith('/src/styles.css')) return
         return source.replace(/^@import url\([^\n]+\);\n/m, '')
