@@ -45,7 +45,7 @@ These need hardware, credentials, or a release decision:
 - Physical iPhone: airplane mode with installed files, lock-screen recording and background upload, phone-call interruption, denied microphone, memory on an older iPhone.
 - Live ElevenLabs and OpenRouter calls. No keys are available locally, so provider tests use doubles.
 - Accuracy with the owner's real voice. The samples were synthetic speech.
-- `LOCAL_SPEECH_ENABLED` stays unset in production until the iPhone checks pass.
+- A capture from the new iPhone build. None had reached production as of 2027-01-01 16:12 EST, so the live ElevenLabs path and its usage fields are unconfirmed.
 
 ## Release
 2027-01-01, commit `ed4b9bf`:
@@ -53,3 +53,4 @@ These need hardware, credentials, or a release decision:
 - CI passed on the commit, then `main` was fast-forwarded. The backend deployed and migrated to `0022_voice_settings`. The RLS check passed with the runtime role.
 - `task-reminder-cron` was deployed manually, and its next scheduled run was clean.
 - A signed build was installed over the existing app on the owner's iPhone. It opened and loaded and saved voice settings against production.
+- `LOCAL_SPEECH_ENABLED=true` was set on `backend` at 16:10 EST at the owner's request.

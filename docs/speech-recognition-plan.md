@@ -3,7 +3,7 @@
 **Agent brief**  
 Work only in `/Users/sankal/Documents/professional/gust-app`. Implement this plan in reviewable stages with tests and documentation. Read the root, backend and frontend `AGENTS.md` and current product decisions. Starting revision reviewed was `98b3c66`. Recheck the current tree. Use the Makefile-managed local stack and test doubles. Leave production settings, credentials and deployments unchanged. No dependency on work in Kalo or Parley.
 
-**Status (2027-01-01 16:08 EST):** Released to production with on-device speech hidden, and installed on the owner's iPhone. Boxes left open need dictation checks on that phone. See the [task output](task-output/2026-12-31-reliable-dictation-and-on-device-speech.md) for differences from this plan.
+**Status (2027-01-01 16:08 EST):** Released to production with on-device speech on, and installed on the owner's iPhone. Boxes left open need dictation checks on that phone. See the [task output](task-output/2026-12-31-reliable-dictation-and-on-device-speech.md) for differences from this plan.
 
 ## Product decision
 
