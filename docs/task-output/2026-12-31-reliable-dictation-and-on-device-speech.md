@@ -21,7 +21,7 @@ Implements [speech-recognition-plan.md](../speech-recognition-plan.md). Nothing 
 - `src/lib/speech/`: WASM engine, worker, verified pack store, waiting transcripts.
 - Settings: backup switch, vocabulary editor, device speech, offline choice, downloads, and licenses.
 - Capture: engine used, waiting transcripts, retry, and "Use cloud instead".
-- Fixed on the way: captures made offline used to pause inside the app instead of being saved with a clear message, because React Query pauses mutations while offline. Firefox recordings are now labelled Ogg instead of WebM.
+- Fixed on the way: captures made offline used to pause inside the app instead of being saved with a clear message, because React Query pauses mutations while offline. Ogg recordings are now labelled Ogg instead of WebM.
 
 ## Differences From the Plan
 - The public web app was retired on 2026-12-18, so the browser work only reaches the local web app today.
@@ -35,11 +35,14 @@ Implements [speech-recognition-plan.md](../speech-recognition-plan.md). Nothing 
 - Migration `0001` to `0022` ran on a throwaway Postgres 17.
 - `swiftc -parse` passes, and the whole app type-checks against the real Capacitor sources through Mac Catalyst.
 - The shipped Swift engine code ran on a Mac with `.m4a` samples: download, cancel, verification, damaged pack, silence, TinyASR, and Apple Speech. Seventeen draft-rule checks also passed.
-- A headless Chrome run used the production build, a fake API, and a fake microphone: model download, local capture, offline transcript, failed send and retry with the same ID, evicted model, and explicit cloud switch. No audio left the browser until the switch.
+- The same browser journey passed in Chrome, WebKit (Safari's engine), and Firefox, using the production build, a fake API, and injected speech: model download, cancel, local capture, offline transcript, failed send and retry with the same ID, evicted model, and explicit cloud switch. No audio left the browser until the switch. WebKit records `audio/mp4`, the others `audio/webm`.
+- Firefox exposed a real bug, now fixed with a test: the download waited for the answer to Firefox's storage prompt, so it sat at 0% and ignored Cancel.
+- The Makefile stack was started from a clean clone. Postgres migrated to `0022`, and the live API was checked for sign-in, CSRF, validation, saved words, a retried offline transcript (one capture), and clear errors without provider keys.
+- `.github/workflows/ios.yml` builds the app with Xcode, unsigned, for iPhone and for the simulator with `TinyASR.xcframework` linked, then starts it in a simulator. Both builds and the launch check passed on commit `749a83f`. The check proves the app opens and stays open, not that dictation works on a device.
 
 ## Still Pending
-- Xcode was not available: `xcodebuild -list`, the unsigned Simulator build, and linking `TinyASR.xcframework` into the app.
+These need hardware, credentials, or a release decision:
 - Physical iPhone: airplane mode with installed files, lock-screen recording and background upload, phone-call interruption, denied microphone, memory on an older iPhone.
-- Safari and Firefox with the browser recognizer.
-- Live ElevenLabs and OpenRouter calls. Provider tests use doubles.
+- Live ElevenLabs and OpenRouter calls. No keys are available locally, so provider tests use doubles.
 - Accuracy with the owner's real voice. The samples were synthetic speech.
+- Production rollout: merging to `main` deploys the backend and runs migration `0022`. Follow the migration runbook.

@@ -8,7 +8,7 @@
 - **Model files come from a pinned public address, not from Gust:** The plan asked for self-hosted files. The production web host was retired on 2026-12-18, and the marketing site has a 25 MB file limit, so both clients download from one pinned Hugging Face revision and refuse anything whose SHA-256 differs. The engine code itself ships with each client. Moving to Gust storage later means changing one URL in two files.
 - **Apple Speech only on iOS 26 or later:** Older iPhones mark it unavailable and can use TinyASR, instead of adding a second, older Apple API with weaker on-device guarantees.
 - **English only for now:** The pinned pack covers English, Russian, and Ukrainian, and Gust asks for English.
-- **Vocabulary is on by default:** Group names and saved words fixed "Kalo" and "Parley" without inserting them into unrelated sentences. The cost is about $0.05 per audio hour on top of $0.20, and group names are shared with ElevenLabs. Apple's recognizers accepted the list but ignored it in tests, and Settings says so.
+- **Vocabulary is on by default (confirmed by the owner):** Group names and saved words fixed "Kalo" and "Parley" without inserting them into unrelated sentences. The cost is about $0.05 per audio hour on top of $0.20, and group names are shared with ElevenLabs. Apple's recognizers accepted the list but ignored it in tests, and Settings says so.
 - **On-device speech ships off:** `LOCAL_SPEECH_ENABLED` defaults to false. Turning it off later hides the choice but never redirects a device that already uses it.
 
 ## 2026-12-27 13:31 EST
