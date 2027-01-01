@@ -1,6 +1,6 @@
 # Gust — Production Deployment Guide
 
-Last updated: 2026-12-18
+Last updated: 2027-01-01
 
 ## Production Topology
 
@@ -32,7 +32,7 @@ npx wrangler pages deploy marketing --project-name=gust-frontend --branch=main
 
 ## 1. Building & Installing the iOS App
 
-Requires Node 24 (`@capacitor/cli@9.2.0` requires Node `>=24.0.0`) and Xcode signed with Team `9ZM85TW35D`:
+Requires Node 24 (`@capacitor/cli@9.2.0` requires Node `>=24.0.0`) and Xcode signed with Team `9ZM85TW35D`. If Xcode is not the selected developer directory, set `DEVELOPER_DIR` to its `Contents/Developer` folder first:
 
 ```bash
 cd frontend
@@ -56,7 +56,7 @@ xcrun devicectl device install app --device <IPHONE_UDID> \
 ## 2. Deploying Backend & Scheduled Worker Changes (Railway)
 
 ### Automatic Deploy
-- Pushing to `main` triggers Railway's GitHub auto-deploy for `backend` (runs `alembic upgrade head` in `preDeployCommand`, then starts Uvicorn) and `task-reminder-cron` (rebuilt from `/backend` using `backend/railway.task-reminder-cron.json`).
+- Pushing to `main` triggers Railway's GitHub auto-deploy for `backend` (runs `alembic upgrade head` in `preDeployCommand`, then starts Uvicorn). `task-reminder-cron` did not redeploy on the 2027-01-01 push, so deploy it manually after every backend release.
 - CI (`.github/workflows/ci.yml`) validates frontend lint/test/build and backend ruff/pytest/alembic heads on every push and PR.
 
 ### Manual Deploy (Railway CLI)
