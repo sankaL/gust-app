@@ -31,6 +31,14 @@ jobs:
             destination: generic/platform=iOS Simulator
     steps:
       - uses: actions/checkout@v4
+      # A first boot takes minutes, so it runs alongside the build.
+      - name: Begin booting a simulator
+        if: matrix.sdk == 'iphonesimulator'
+        run: |
+          device=$(xcrun simctl list devices available --json \
+            | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name == "iPhone 17")][-1].udid')
+          echo "DEVICE=$device" >> "$GITHUB_ENV"
+          xcrun simctl boot "$device"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -44,14 +52,21 @@ jobs:
             -project ios/App/App.xcodeproj -scheme App -configuration Debug \
             -sdk ${{ matrix.sdk }} -destination '${{ matrix.destination }}' \
             -derivedDataPath "$RUNNER_TEMP/build" CODE_SIGNING_ALLOWED=NO
-      - name: Start the app in a simulator
+      - name: Wait for the simulator
         if: matrix.sdk == 'iphonesimulator'
+        timeout-minutes: 10
+        run: xcrun simctl bootstatus "$DEVICE"
+      - name: Install the app
+        if: matrix.sdk == 'iphonesimulator'
+        timeout-minutes: 5
+        run: xcrun simctl install "$DEVICE" "$RUNNER_TEMP/build/Build/Products/Debug-iphonesimulator/App.app"
+      - name: Start the app
+        if: matrix.sdk == 'iphonesimulator'
+        timeout-minutes: 5
         run: |
-          device=$(xcrun simctl list devices available --json \
-            | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][-1].udid')
-          xcrun simctl bootstatus "$device" -b
-          xcrun simctl install "$device" "$RUNNER_TEMP/build/Build/Products/Debug-iphonesimulator/App.app"
-          launched=$(xcrun simctl launch "$device" ca.gustapp.ios)
-          sleep 15
-          # The app runs as a Mac process, so a crash on start shows up as a missing one.
-          kill -0 "${launched##* }"
+          launched=$(xcrun simctl launch "$DEVICE" ca.gustapp.ios)
+          echo "APP_PID=${launched##* }" >> "$GITHUB_ENV"
+      - name: Check that it keeps running
+        if: matrix.sdk == 'iphonesimulator'
+        # A simulator app is a process on the Mac, so a crash on start shows up as a missing one.
+        run: sleep 15 && kill -0 "$APP_PID"

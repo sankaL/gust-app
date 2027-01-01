@@ -108,8 +108,9 @@ async function requireSpace() {
   if (estimate?.quota !== undefined && estimate.quota - (estimate.usage ?? 0) < NEEDED_BYTES) {
     throw new SpeechError('lowStorage')
   }
-  // Asking to persist lowers the chance of eviction; a refusal is fine.
-  await navigator.storage?.persist?.().catch(() => false)
+  // Asking to persist lowers the chance of eviction; a refusal is fine. Never awaited: Firefox asks the
+  // user first, and an unanswered question must not hold up the download or its Cancel button.
+  void navigator.storage?.persist?.().catch(() => false)
 }
 
 async function download(controller: AbortController, onPercent: (percent: number) => void) {

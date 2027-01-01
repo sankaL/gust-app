@@ -71,6 +71,15 @@ describe('speech download', () => {
     expect(init).toMatchObject({ credentials: 'omit', referrerPolicy: 'no-referrer' })
   })
 
+  it('does not wait for a browser that asks before keeping files', async () => {
+    vi.stubGlobal('navigator', {
+      storage: { estimate: () => Promise.resolve({ quota, usage: 0 }), persist: () => new Promise<boolean>(() => {}) },
+    })
+    const fetchMock = respondWith(new Uint8Array(100))
+    await expect(installPack(vi.fn())).rejects.toMatchObject({ code: 'download' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('refuses to start without enough free space', async () => {
     quota = 1_000_000
     const fetchMock = respondWith(new Uint8Array(1))
