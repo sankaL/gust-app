@@ -166,6 +166,9 @@ function createFetchMock() {
 
     const completeMatch = url.match(/\/captures\/([^/]+)\/complete$/)
     if (completeMatch && method === 'POST') {
+      if (state.extractedByCapture[completeMatch[1]]?.some((task) => task.status === 'pending')) {
+        return Promise.resolve(jsonResponse({ error: { code: 'capture_state_conflict', message: 'Capture still has pending extracted tasks to review.' } }, { status: 409 }))
+      }
       return Promise.resolve(jsonResponse({ status: 'completed' }))
     }
 
@@ -265,6 +268,10 @@ function createStalledPendingRefreshFetchMock() {
   return { fetchMock, state }
 }
 
+function completeCallCount(fetchMock: ReturnType<typeof createFetchMock>['fetchMock']) {
+  return fetchMock.mock.calls.filter(([input, init]) => requestUrl(input).endsWith('/captures/capture-1/complete') && init?.method === 'POST').length
+}
+
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -313,7 +320,7 @@ describe('capture pending list dedupe', () => {
     expect(within(reviewSheet).getAllByText('Captured task 2')).toHaveLength(1)
   })
 
-  it('shows no visible header in the review step and finishes the review once on Escape', async () => {
+  it('shows no visible header in the review step and says once where unapproved tasks wait on Escape', async () => {
     const { fetchMock } = createFetchMock()
     vi.stubGlobal('fetch', fetchMock)
     renderCaptureRoute()
@@ -329,11 +336,14 @@ describe('capture pending list dedupe', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: '1 new task' })).not.toBeInTheDocument()
     })
-    const completeCalls = fetchMock.mock.calls.filter(([input, init]) => requestUrl(input as RequestInfo).endsWith('/captures/capture-1/complete') && (init)?.method === 'POST')
-    expect(completeCalls).toHaveLength(1)
+    expect(screen.getAllByText('1 task is waiting in Review.')).toHaveLength(1)
+    expect(completeCallCount(fetchMock)).toBe(0)
+
+    await user.click(screen.getByRole('button', { name: 'Review' }))
+    expect(within(await screen.findByRole('dialog', { name: '2 pending tasks' })).getByText('Active capture task')).toBeInTheDocument()
   })
 
-  it('reviews only the active capture in the capture sheet and closes after Done', async () => {
+  it('reviews only the active capture in the capture sheet and completes it once every task is handled', async () => {
     const { fetchMock } = createFetchMock()
     vi.stubGlobal('fetch', fetchMock)
     renderCaptureRoute()
@@ -346,11 +356,10 @@ describe('capture pending list dedupe', () => {
     expect(within(captureSheet).queryByText('Other capture task')).not.toBeInTheDocument()
     expect(within(captureSheet).getByRole('button', { name: /1 more task from earlier captures/ })).toBeInTheDocument()
 
-    await user.click(within(captureSheet).getByRole('button', { name: 'Close capture' }))
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: '1 new task' })).not.toBeInTheDocument()
-    })
-    expect(fetchMock.mock.calls.some(([input, init]) => requestUrl(input as RequestInfo).endsWith('/captures/capture-1/complete') && (init)?.method === 'POST')).toBe(true)
+    await user.click(within(captureSheet).getByRole('button', { name: 'Approve All' }))
+    await user.click(await screen.findByRole('button', { name: 'Done' }))
+    await waitFor(() => expect(completeCallCount(fetchMock)).toBe(1))
+    expect(screen.queryByText(/waiting in Review/)).not.toBeInTheDocument()
   })
 
   it('scopes Approve All to the active capture in the capture sheet and to every capture in Review', async () => {

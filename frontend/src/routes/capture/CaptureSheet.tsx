@@ -365,6 +365,7 @@ export function CaptureSheet({ controller, open, launchMode, onConsumeLaunchMode
   const { queries, review } = controller
   const reviewTasks = queries.extractedTasks.filter((task) => task.status === 'pending')
   const bulk = useBulkAction()
+  const { showNotification } = useNotifications()
   useLaunchMode({ open, launchMode, controller, onConsumeLaunchMode })
   const warmSpeech = controller.browser.warm
   useEffect(() => { if (open) warmSpeech() }, [open, warmSpeech])
@@ -380,6 +381,13 @@ export function CaptureSheet({ controller, open, launchMode, onConsumeLaunchMode
   // Close first so a swipe or Escape never waits on the network (or fires twice while waiting); completeReview reports its own errors.
   function finishReview() {
     onClose()
+    // The server only completes a capture once every task is handled, so an unfinished one is left as it is.
+    if (!queries.extracted.data || bulk.running) return
+    if (reviewTasks.length > 0) {
+      const waiting = reviewTasks.length === 1 ? '1 task is' : `${reviewTasks.length} tasks are`
+      showNotification({ type: 'success', message: `${waiting} waiting in Review.`, actionLabel: 'Review', onAction: onOpenReview })
+      return
+    }
     void controller.completeReview()
   }
 

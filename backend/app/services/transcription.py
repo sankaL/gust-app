@@ -405,6 +405,8 @@ class ElevenLabsTranscriptionService(OpenRouterTranscriptionService):
         fields: dict[str, str | list[str]] = {
             "model_id": ELEVENLABS_SCRIBE_MODEL,
             "timestamps_granularity": "none",
+            # On by default, this writes background sounds such as "[music playing]" into the text.
+            "tag_audio_events": "false",
         }
         if keyterms:
             fields["keyterms"] = list(keyterms)

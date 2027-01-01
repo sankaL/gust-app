@@ -218,6 +218,7 @@ def test_elevenlabs_sends_keyterms_only_when_present_and_estimates_cost(
     )
 
     assert bodies[0].count(b'name="keyterms"') == len(keyterms)
+    assert b'name="tag_audio_events"\r\n\r\nfalse\r\n' in bodies[0]
     assert result.model == "scribe_v3"
     assert result.audio_duration_ms == 360_000
     assert result.estimated_cost_usd == pytest.approx(expected_cost)
